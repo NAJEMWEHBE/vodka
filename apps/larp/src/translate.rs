@@ -842,8 +842,9 @@ fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) + S
 /// How many threads translate (`jobs`, else every one of `logical`
 /// processors). With `pipelines` each also has the host driver compile,
 /// which commits memory of its own: at most as many as a run's workers
-/// (three quarters of the processors, 2 to 24, `larp_gpu::pipeline`), and
-/// of those what the commit headroom allows (`slots`,
+/// (three quarters of the processors, 2 to 24, `larp_gpu::pipeline`; an
+/// explicit `jobs` 1 to 24, as `LARP_PIPELINE_WORKERS` is), and of those
+/// what the commit headroom allows (`slots`,
 /// `larp_gpu::pipeline::compile_slots`). At least one.
 fn worker_threads(
     jobs: Option<usize>,
@@ -854,7 +855,7 @@ fn worker_threads(
     if !pipelines {
         return jobs.unwrap_or(logical).max(1);
     }
-    let wanted = jobs.unwrap_or_else(|| (logical * 3 / 4).clamp(2, 24)).max(1);
+    let wanted = jobs.map_or_else(|| (logical * 3 / 4).clamp(2, 24), |j| j.clamp(1, 24));
     slots(wanted).clamp(1, wanted)
 }
 
@@ -1076,6 +1077,9 @@ mod tests {
         assert_eq!(worker_threads(None, 8, true, |n| n), 6);
         assert_eq!(worker_threads(None, 32, true, |n| n.min(3)), 3);
         assert_eq!(worker_threads(Some(64), 32, true, |n| n.min(4)), 4);
+        // An explicit --jobs is held to the runtime's 24 workers at most too.
+        assert_eq!(worker_threads(Some(64), 32, true, |n| n), 24);
+        assert_eq!(worker_threads(Some(3), 32, true, |n| n), 3);
         assert_eq!(worker_threads(Some(0), 32, true, |_| 0), 1);
         assert_eq!(worker_threads(None, 1, false, |n| n), 1);
     }
