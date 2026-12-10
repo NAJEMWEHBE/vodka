@@ -2852,10 +2852,15 @@ enum FastTraceMode {
 }
 
 fn parse_fast_trace_mode(val: Option<&str>) -> FastTraceMode {
-    match val.map(str::trim) {
-        Some("0" | "off" | "OFF" | "false" | "FALSE") => FastTraceMode::Off,
-        Some("all" | "ALL" | "blas" | "BLAS") => FastTraceMode::All,
-        _ => FastTraceMode::TopOnly,
+    let Some(s) = val.map(str::trim) else {
+        return FastTraceMode::TopOnly;
+    };
+    if s.eq_ignore_ascii_case("0") || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+        FastTraceMode::Off
+    } else if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("blas") {
+        FastTraceMode::All
+    } else {
+        FastTraceMode::TopOnly
     }
 }
 

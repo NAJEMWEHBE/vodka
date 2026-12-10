@@ -219,12 +219,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Clear only launcher-managed `LARP_*` variables so stale launcher settings
-    // cannot leak across runs while user diagnostic/tuning overrides (such as
+    // Clear only launcher-managed `LARP_*` variables (plus any `SETTINGS`
+    // launch-env key like `LARP_RESOLUTION`) so stale launcher settings cannot
+    // leak across runs while user diagnostic/tuning overrides (such as
     // `LARP_RT_FAST_TRACE=0` or `LARP_SHADER_OPT=...`) remain honored (#66).
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().to_ascii_uppercase();
-        if MANAGED_LARP_ENV_KEYS.contains(&name.as_str()) {
+        if is_managed_larp_env(&name) {
             child.env_remove(key);
         }
     }
@@ -909,6 +910,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MNK_BINDINGS",
     "LARP_OVERLAY_THEME",
     "LARP_MFG_UNLOCKER",
+    "LARP_RESOLUTION",
     "LARP_DLSS_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
@@ -925,6 +927,14 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_DSTORAGE_CACHE_GB",
 ];
+
+fn is_managed_larp_env(upper_name: &str) -> bool {
+    MANAGED_LARP_ENV_KEYS.contains(&upper_name)
+        || SETTINGS
+            .iter()
+            .filter_map(|def| def.env)
+            .any(|env_key| env_key.eq_ignore_ascii_case(upper_name))
+}
 
 #[cfg(test)]
 mod tests {
@@ -1056,11 +1066,20 @@ mod tests {
 
     #[test]
     fn unmanaged_larp_env_keys_are_not_removed_by_launcher() {
-        assert!(!MANAGED_LARP_ENV_KEYS.contains(&"LARP_RT_FAST_TRACE"));
-        assert!(!MANAGED_LARP_ENV_KEYS.contains(&"LARP_SHADER_OPT"));
-        assert!(!MANAGED_LARP_ENV_KEYS.contains(&"LARP_ASYNC_COMPUTE"));
-        assert!(!MANAGED_LARP_ENV_KEYS.contains(&"LARP_NO_MODS"));
-        assert!(MANAGED_LARP_ENV_KEYS.contains(&"LARP_DLSS_INT8"));
-        assert!(MANAGED_LARP_ENV_KEYS.contains(&"LARP_CACHE_DIR"));
+        assert!(!is_managed_larp_env("LARP_RT_FAST_TRACE"));
+        assert!(!is_managed_larp_env("LARP_SHADER_OPT"));
+        assert!(!is_managed_larp_env("LARP_ASYNC_COMPUTE"));
+        assert!(!is_managed_larp_env("LARP_NO_MODS"));
+        assert!(is_managed_larp_env("LARP_DLSS_INT8"));
+        assert!(is_managed_larp_env("LARP_CACHE_DIR"));
+        assert!(is_managed_larp_env("LARP_RESOLUTION"));
+        for def in SETTINGS {
+            if let Some(env_key) = def.env {
+                assert!(
+                    is_managed_larp_env(&env_key.to_ascii_uppercase()),
+                    "SETTINGS env key {env_key} must be managed"
+                );
+            }
+        }
     }
 }
