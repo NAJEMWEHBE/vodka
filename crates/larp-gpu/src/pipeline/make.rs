@@ -1273,6 +1273,9 @@ fn next() -> Arc<Pending> {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
+///
+/// How many of them compile at once follows the commit headroom
+/// ([`effective_compile_slots`], [`Slot`]).
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let workers = (logical * 3 / 4).clamp(2, 24);
@@ -1280,12 +1283,125 @@ fn worker_count() -> usize {
     workers
 }
 
+/// The commit headroom kept free of compiles: under it one compile runs
+/// at a time.
+const COMMIT_RESERVE: u64 = 2 << 30;
+/// The commit headroom each compile past the first is given.
+///
+/// Both chosen, not measured: what one driver compile commits at its peak
+/// is not known here. With 24 workers they compile all at once from 25 GiB
+/// of headroom up, and one at a time under 3 GiB. One run's commit
+/// charge reached 159 GB, RAM and page file, and took the desktop with it
+/// (issue #129).
+const COMMIT_PER_SLOT: u64 = 1 << 30;
+
+/// How many of `max_workers` may compile at once with `commit_headroom`
+/// bytes before the commit limit (`crate::host::available_commit_headroom`):
+/// all of them if it is not known or ample, fewer as it drops, and never
+/// fewer than one, so the queue still empties (the title is held at its
+/// menu until it has, [`holding_input`], [`wait_until_all_made`]).
+pub(crate) fn effective_compile_slots(max_workers: usize, commit_headroom: Option<u64>) -> usize {
+    let max = max_workers.max(1);
+    let Some(headroom) = commit_headroom else {
+        return max;
+    };
+    let more = headroom.saturating_sub(COMMIT_RESERVE) / COMMIT_PER_SLOT;
+    usize::try_from(more).map_or(max, |more| more.saturating_add(1).min(max))
+}
+
+/// How often a worker waiting for a slot ([`SlotGate`]) looks at the
+/// commit headroom again, and how long a reading of it stands
+/// ([`compile_slots_now`]): nothing signals its return.
+const SLOT_POLL: Duration = Duration::from_millis(250);
+
+/// The workers compiling now, of those [`effective_compile_slots`] allows.
+/// A worker takes a slot before it takes a pipeline from the queue
+/// ([`next`]), so a worker waiting for one holds no pipeline a title
+/// thread could make itself ([`claim`]). Title threads take none.
+struct SlotGate {
+    in_use: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl SlotGate {
+    const fn new() -> SlotGate {
+        SlotGate { in_use: Mutex::new(0), freed: Condvar::new() }
+    }
+
+    /// Waits until fewer than `allowed()` (at least one) are in use, and
+    /// takes one.
+    fn acquire(&self, allowed: impl Fn() -> usize) {
+        let mut in_use = self.in_use.lock().unwrap_or_else(|e| e.into_inner());
+        while *in_use >= allowed().max(1) {
+            in_use = self.freed.wait_timeout(in_use, SLOT_POLL).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *in_use += 1;
+    }
+
+    fn release(&self) {
+        let mut in_use = self.in_use.lock().unwrap_or_else(|e| e.into_inner());
+        *in_use = in_use.saturating_sub(1);
+        self.freed.notify_one();
+    }
+}
+
+static SLOTS: SlotGate = SlotGate::new();
+
+/// A slot taken ([`SlotGate::acquire`]), given back when dropped.
+struct Slot;
+
+impl Slot {
+    fn take() -> Slot {
+        SLOTS.acquire(|| compile_slots_now(WORKERS.load(Ordering::Relaxed) as usize));
+        Slot
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        SLOTS.release();
+    }
+}
+
+/// [`effective_compile_slots`] for `max` workers with the commit headroom
+/// read at most every [`SLOT_POLL`], and said when it changes.
+fn compile_slots_now(max: usize) -> usize {
+    /// When the headroom was last read (`crate::host::now_ms`), what it
+    /// was, and the slots it gave.
+    static READ: Mutex<(Option<u64>, Option<u64>, usize)> = Mutex::new((None, None, 0));
+    let now = crate::host::now_ms();
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = read.0
+        && now.saturating_sub(at) < SLOT_POLL.as_millis() as u64
+    {
+        return effective_compile_slots(max, read.1);
+    }
+    let headroom = crate::host::available_commit_headroom();
+    let slots = effective_compile_slots(max, headroom);
+    if slots < max {
+        static THROTTLED: std::sync::Once = std::sync::Once::new();
+        THROTTLED.call_once(|| {
+            tracing::info!(
+                slots,
+                workers = max,
+                headroom_gb = format_args!("{:.1}", headroom.unwrap_or(0) as f64 / 1e9),
+                "host pipeline workers: fewer compile at once, the commit headroom is low (the first time)"
+            );
+        });
+    }
+    if slots != read.2 && read.2 != 0 {
+        tracing::debug!(slots, workers = max, "host pipeline workers: compiles at once");
+    }
+    *read = (Some(now), headroom, slots);
+    slots
+}
+
 /// Whether bulk startup/loading pipeline compilation is active (menu hold or
 /// render-phase wait, before gameplay). During bulk builds workers run at
 /// normal priority so Alt-Tabbing to another app (like a browser) does not
 /// starve or EcoQoS-throttle compilation; during gameplay they drop back to
 /// below-normal so stray compiles never preempt title render/audio threads.
-fn bulk_building() -> bool {
+pub(super) fn bulk_building() -> bool {
     HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
 }
 
@@ -1313,10 +1429,11 @@ fn disable_worker_power_throttling() {
     }
 }
 
-/// Keeps a pipeline worker at `THREAD_PRIORITY_NORMAL` during bulk startup /
+/// Keeps a pipeline worker (or a blobs writer, `super::blobs`) at
+/// `THREAD_PRIORITY_NORMAL` during bulk startup /
 /// loading builds (`bulk == true`) and `THREAD_PRIORITY_BELOW_NORMAL` during
 /// gameplay (`bulk == false`), avoiding redundant syscalls in steady state.
-fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) {
+pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) {
     if *current_bulk == Some(bulk) {
         return;
     }
@@ -1347,12 +1464,15 @@ fn workers() -> bool {
                     sync_worker_priority(bulk_building(), &mut current_bulk);
                     loop {
                         let asked = Instant::now();
+                        // Before the pipeline is taken ([`SlotGate`]).
+                        let slot = Slot::take();
                         let p = next();
                         sync_worker_priority(bulk_building(), &mut current_bulk);
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        drop(slot);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -1407,5 +1527,67 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn compile_slots_follow_commit_headroom() {
+        // Not known: as many as the workers.
+        assert_eq!(effective_compile_slots(24, None), 24);
+        // Ample: full speed.
+        assert_eq!(effective_compile_slots(24, Some(64 * GIB)), 24);
+        assert_eq!(effective_compile_slots(8, Some(64 * GIB)), 8);
+        // Low (under the reserve): one compile at a time, never none.
+        assert_eq!(effective_compile_slots(24, Some(GIB)), 1);
+        assert_eq!(effective_compile_slots(24, Some(0)), 1);
+        assert_eq!(effective_compile_slots(0, Some(64 * GIB)), 1);
+        // In between: fewer, and never more as headroom drops.
+        let mid = effective_compile_slots(24, Some(8 * GIB));
+        assert!(1 < mid && mid < 24, "{mid}");
+        let mut last = usize::MAX;
+        for headroom in (0..=64u64).rev().map(|g| g * GIB / 2) {
+            let slots = effective_compile_slots(24, Some(headroom));
+            assert!(slots <= last && (1..=24).contains(&slots));
+            last = slots;
+        }
+    }
+
+    #[test]
+    fn a_worker_waits_for_a_slot_and_goes_on_when_one_frees() {
+        let gate = Arc::new(SlotGate::new());
+        gate.acquire(|| 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiting = Arc::clone(&gate);
+        std::thread::spawn(move || {
+            waiting.acquire(|| 1);
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "one slot, already taken");
+        gate.release();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "the slot freed, the worker goes on");
+    }
+
+    #[test]
+    fn a_worker_goes_on_when_headroom_returns_and_zero_means_one() {
+        let gate = Arc::new(SlotGate::new());
+        // No headroom at all still lets one compile run.
+        gate.acquire(|| 0);
+        let allowed = Arc::new(AtomicUsize::new(1));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (waiting, seen) = (Arc::clone(&gate), Arc::clone(&allowed));
+        std::thread::spawn(move || {
+            waiting.acquire(|| seen.load(Ordering::Relaxed));
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        // Nothing released: the commit headroom came back.
+        allowed.store(2, Ordering::Relaxed);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 }
