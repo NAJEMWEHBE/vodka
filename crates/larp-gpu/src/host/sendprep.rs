@@ -279,6 +279,7 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
 struct Plan {
     bounds: Vec<usize>,
     hosts: Vec<usize>,
+    #[cfg(feature = "diagnostics")]
     summaries: Vec<Summary>,
 }
 
@@ -288,7 +289,12 @@ fn plan(lists: &[This]) -> Plan {
     let mut seen = super::FastSet::<This>::default();
     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
         add(CUT_TWICE, 1);
-        return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
+        return Plan {
+            bounds: vec![0, n],
+            hosts: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            summaries: Vec::new(),
+        };
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
@@ -304,7 +310,12 @@ fn plan(lists: &[This]) -> Plan {
         summary
     }).collect();
     let bounds = cut_bounds(&sums, parts());
-    Plan { bounds, hosts: counts, summaries: sums }
+    Plan {
+        bounds,
+        hosts: counts,
+        #[cfg(feature = "diagnostics")]
+        summaries: sums,
+    }
 }
 
 fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
@@ -360,9 +371,9 @@ struct Call {
     /// Live: the groups' title-list boundaries and the title lists'
     /// summaries, for the check after each group is sent (diagnostics
     /// builds, `check_rest`).
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     bounds: Vec<usize>,
-    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    #[cfg(feature = "diagnostics")]
     summaries: Vec<Summary>,
     /// Report: where each group's runs end in the one submission.
     run_ends: Vec<usize>,
@@ -424,7 +435,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             CALL.with(|c| {
                 *c.borrow_mut() = Some(Call {
                     mode: m,
+                    #[cfg(feature = "diagnostics")]
                     bounds: plan.bounds,
+                    #[cfg(feature = "diagnostics")]
                     summaries: Vec::new(),
                     run_ends,
                     group: 0,
@@ -443,7 +456,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
             mode: m,
+            #[cfg(feature = "diagnostics")]
             bounds: plan.bounds.clone(),
+            #[cfg(feature = "diagnostics")]
             summaries: plan.summaries,
             run_ends: Vec::new(),
             group: 0,

@@ -190,17 +190,21 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 
 /// The most frames DLSS generates to one of the title's, the most Streamline
 /// has said with its frame generation on (0: not said yet; never lowered,
-/// [`update_dlss_most`]). [`prepare`] asks before the swap chain is made,
+/// [`most_for`]). [`prepare`] asks before the swap chain is made,
 /// when Streamline may not know.
 static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
+
+fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
+    match generator {
+        Generator::Dlss if said != 0 => offered.max(said).min(MOST_GENERATED),
+        _ => offered,
+    }
+}
 
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
 /// Streamline has said since.
 fn most_now(generator: Generator, offered: u32) -> u32 {
-    match (generator, DLSS_MOST.load(Relaxed)) {
-        (Generator::Dlss, said) if said != 0 => said.min(MOST_GENERATED),
-        _ => offered,
-    }
+    most_for(generator, offered, DLSS_MOST.load(Relaxed))
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
@@ -1501,13 +1505,45 @@ static SL_STUCK: AtomicU32 = AtomicU32::new(0);
 static SL_TRIES: AtomicU32 = AtomicU32::new(0);
 /// Frames of the title in a row DLSS-G was off for.
 static SL_OFF_FRAMES: AtomicU32 = AtomicU32::new(0);
+/// Per-present pacer for the F9 shown-FPS counter: spreads the last polled
+/// `shown_beyond(presented, since)` evenly across presents instead of adding
+/// a 30-frame lump against the 1.0 s sliding window.
+static SL_SHOWN_PACER: Mutex<ShownPacer> = Mutex::new(ShownPacer::new());
 
-/// The most DLSS generates to a frame, `current` as known and `reported`
-/// as Streamline says now: never lowered. It is the card's and driver's,
-/// and a report made while DLSS-G is off or just back on (from a map or a
-/// menu) may say 1, which would hold every later frame to 2x.
-fn update_dlss_most(current: u32, reported: u32) -> u32 {
-    current.max(reported)
+/// Integer Bresenham accumulator that emits `num / den` extra generated
+/// frames per present so F9's sliding window sees a smooth shown rate.
+struct ShownPacer {
+    num: u32,
+    den: u32,
+    rem: u32,
+}
+
+impl ShownPacer {
+    const fn new() -> Self {
+        Self { num: 0, den: 0, rem: 0 }
+    }
+
+    fn update(&mut self, beyond: u32, presents: u32) {
+        self.num = beyond;
+        self.den = presents;
+        self.rem = if presents == 0 { 0 } else { self.rem % presents };
+    }
+
+    fn reset(&mut self) {
+        self.num = 0;
+        self.den = 0;
+        self.rem = 0;
+    }
+
+    fn step(&mut self) -> u32 {
+        if self.den == 0 || self.num == 0 {
+            return 0;
+        }
+        let total = u64::from(self.rem) + u64::from(self.num);
+        let den = u64::from(self.den);
+        self.rem = (total % den) as u32;
+        (total / den) as u32
+    }
 }
 
 /// Whether to ask DLSS-G's state at this present: `since_poll` presents
@@ -1557,6 +1593,7 @@ fn sl_start_over() {
     SL_STUCK.store(0, Relaxed);
     SL_TRIES.store(0, Relaxed);
     SL_OFF_FRAMES.store(0, Relaxed);
+    held(&SL_SHOWN_PACER).reset();
 }
 
 /// Streamline's frame generation off, its resources kept.
@@ -1657,6 +1694,7 @@ fn streamline_frame(
         crate::streamline::dlssg(false, count);
         SL_OFF_FRAMES.fetch_add(1, Relaxed);
         SL_POLL_FRESH.store(true, Relaxed);
+        held(&SL_SHOWN_PACER).reset();
         false
     };
     if plain {
@@ -1793,14 +1831,19 @@ fn streamline_frame(
     let fresh = SL_POLL_FRESH.load(Relaxed);
     if !should_poll_dlssg_state(since, fresh) {
         // This frame's present counts towards the next ask.
-        SL_SINCE_POLL.store(since + 1, Relaxed);
+        SL_SINCE_POLL.store(since.saturating_add(1), Relaxed);
+        let extra = held(&SL_SHOWN_PACER).step();
+        if extra > 0 {
+            crate::overlay::perf::presented_more(u64::from(extra));
+        }
         return false;
     }
-    SL_POLL_FRESH.store(false, Relaxed);
-    SL_SINCE_POLL.store(1, Relaxed);
+    let mut switched_off = false;
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
+        SL_POLL_FRESH.store(false, Relaxed);
+        SL_SINCE_POLL.store(1, Relaxed);
         // What the menu offers and a count asked for is held to: never lowered.
-        let _ = DLSS_MOST.fetch_update(Relaxed, Relaxed, |known| Some(update_dlss_most(known, most)));
+        DLSS_MOST.fetch_max(most, Relaxed);
         static STATUS: AtomicU32 = AtomicU32::new(0);
         if STATUS.swap(status, Relaxed) != status {
             tracing::warn!(
@@ -1810,8 +1853,8 @@ fn streamline_frame(
             );
         }
         if !fresh && since > 0 {
-            // The panel's shown rate (F9) counts the frames Streamline added to the presents since.
-            crate::overlay::perf::presented_more(u64::from(shown_beyond(presented, since)));
+            // Smooth the frames Streamline added across each present for the F9 shown rate.
+            held(&SL_SHOWN_PACER).update(shown_beyond(presented, since), since);
             let (stuck, tries, switch_off) =
                 stuck_step(SL_STUCK.load(Relaxed), SL_TRIES.load(Relaxed), presented, since);
             SL_STUCK.store(stuck, Relaxed);
@@ -1821,6 +1864,8 @@ fn streamline_frame(
                 // Back on at the next frame, as a reset, with a fresh baseline.
                 *earlier = None;
                 SL_POLL_FRESH.store(true, Relaxed);
+                held(&SL_SHOWN_PACER).reset();
+                switched_off = true;
                 tracing::warn!(
                     presents = SL_STUCK_AFTER,
                     tries,
@@ -1829,19 +1874,27 @@ fn streamline_frame(
                      switched on again"
                 );
             }
+            static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+            let mut last = held(&LAST);
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                *last = Some(Instant::now());
+                tracing::info!(
+                    status = format_args!("{status:#x}"),
+                    presented,
+                    presents = since,
+                    most_generated = most,
+                    hudless = hudless.is_some(),
+                    "DLSS frame generation: running"
+                );
+            }
         }
-        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-        let mut last = held(&LAST);
-        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
-            *last = Some(Instant::now());
-            tracing::info!(
-                status = format_args!("{status:#x}"),
-                presented,
-                presents = since,
-                most_generated = most,
-                hudless = hudless.is_some(),
-                "DLSS frame generation: running"
-            );
+    } else {
+        SL_SINCE_POLL.store(since.saturating_add(1), Relaxed);
+    }
+    if !switched_off {
+        let extra = held(&SL_SHOWN_PACER).step();
+        if extra > 0 {
+            crate::overlay::perf::presented_more(u64::from(extra));
         }
     }
     false
@@ -1942,19 +1995,93 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, COPY_SLOTS, CopySlot, SL_CLEAN_OFF, SL_POLL_EVERY, SL_STUCK_AFTER, SL_STUCK_TRIES, clean_resume, copy_slot,
-        resume_requires_reset, should_poll_dlssg_state, shown_beyond, stuck_step, update_dlss_most,
+        Arc, AtomicU32, COPY_SLOTS, CopySlot, Generator, MOST_GENERATED, Relaxed, SL_CLEAN_OFF, SL_POLL_EVERY,
+        SL_STUCK_AFTER, SL_STUCK_TRIES, ShownPacer, clean_resume, copy_slot, most_for, resume_requires_reset,
+        should_poll_dlssg_state, shown_beyond, stuck_step,
     };
 
     #[test]
+    fn most_for_never_downgrades_offered_dlss_multiplier() {
+        assert_eq!(most_for(Generator::Dlss, 3, 1), 3, "transient 1 on first poll must not downgrade offered 4x");
+        assert_eq!(most_for(Generator::Dlss, 1, 3), 3, "later Streamline 4x upgrades initial 2x");
+        assert_eq!(most_for(Generator::Dlss, 3, 0), 3, "not said yet keeps offered");
+        assert_eq!(most_for(Generator::Dlss, 1, 9), MOST_GENERATED, "capped at MOST_GENERATED");
+        assert_eq!(most_for(Generator::Fsr, 1, 3), 1, "FSR ignores DLSS_MOST");
+    }
+
+    #[test]
     fn a_known_most_is_never_lowered_by_a_later_report() {
-        assert_eq!(update_dlss_most(0, 0), 0, "not said yet");
-        assert_eq!(update_dlss_most(0, 1), 1);
-        assert_eq!(update_dlss_most(0, 3), 3);
-        assert_eq!(update_dlss_most(1, 3), 3, "more is taken");
-        assert_eq!(update_dlss_most(3, 1), 3, "a transient 1 on resume keeps 4x");
-        assert_eq!(update_dlss_most(2, 0), 2);
-        assert_eq!(update_dlss_most(3, 3), 3);
+        let cell = AtomicU32::new(0);
+        cell.fetch_max(0, Relaxed);
+        assert_eq!(cell.load(Relaxed), 0, "not said yet");
+        cell.fetch_max(1, Relaxed);
+        assert_eq!(cell.load(Relaxed), 1);
+        cell.fetch_max(3, Relaxed);
+        assert_eq!(cell.load(Relaxed), 3, "more is taken");
+        cell.fetch_max(1, Relaxed);
+        assert_eq!(cell.load(Relaxed), 3, "a transient 1 on resume keeps 4x");
+        cell.fetch_max(0, Relaxed);
+        assert_eq!(cell.load(Relaxed), 3);
+    }
+
+    #[test]
+    fn shown_pacer_spreads_polled_generated_frames_smoothly_across_presents() {
+        let mut pacer = ShownPacer::new();
+        assert_eq!(pacer.step(), 0, "nothing emitted before first poll");
+
+        // Steady 4x (90 generated over 30 presents): 3 on every present, no 90-frame lump.
+        pacer.update(shown_beyond(120, 30), 30);
+        let steps: Vec<u32> = (0..30).map(|_| pacer.step()).collect();
+        assert_eq!(steps.iter().sum::<u32>(), 90);
+        assert!(steps.iter().all(|&s| s == 3), "steady 4x must emit 3 per present: {steps:?}");
+
+        // Fractional 2.5x (45 generated over 30 presents): alternates 1 and 2, exact total 45.
+        pacer.update(shown_beyond(75, 30), 30);
+        let frac: Vec<u32> = (0..30).map(|_| pacer.step()).collect();
+        assert_eq!(frac.iter().sum::<u32>(), 45);
+        assert!(frac.iter().all(|&s| s == 1 || s == 2), "fractional rate must stay smooth: {frac:?}");
+
+        // Simulate F9's 250ms-sampled 1.0s sliding window at 28, 45, and 60 fps 4x MFG.
+        for base_fps in [28u32, 45, 60] {
+            let mut p = ShownPacer::new();
+            p.update(shown_beyond(30 * 4, 30), 30);
+            let mut total_shown = 0u64;
+            let mut samples = std::collections::VecDeque::new();
+            let frame_ms = 1000.0 / f64::from(base_fps);
+            let mut next_frame = 0.0f64;
+            let mut min_fps = f64::MAX;
+            let mut max_fps = 0.0f64;
+            for tick in 0..40 {
+                let now = f64::from(tick) * 250.0;
+                while next_frame <= now {
+                    total_shown += 1 + u64::from(p.step());
+                    next_frame += frame_ms;
+                }
+                samples.push_back((now, total_shown));
+                if samples.len() > 5 {
+                    samples.pop_front();
+                }
+                if tick >= 6 {
+                    let (t0, c0) = samples[0];
+                    let (t1, c1) = samples[samples.len() - 1];
+                    let fps = (c1 - c0) as f64 / ((t1 - t0) / 1000.0);
+                    min_fps = min_fps.min(fps);
+                    max_fps = max_fps.max(fps);
+                }
+            }
+            let expected = f64::from(base_fps) * 4.0;
+            assert!(
+                min_fps >= expected * 0.90 && max_fps <= expected * 1.10,
+                "base={base_fps} 4x expected ~{expected}, got [{min_fps:.1}, {max_fps:.1}]"
+            );
+        }
+
+        // Stuck at 1x and reset after off both immediately stop adding generated frames.
+        pacer.update(shown_beyond(30, 30), 30);
+        assert_eq!(pacer.step(), 0);
+        pacer.update(90, 30);
+        pacer.reset();
+        assert_eq!(pacer.step(), 0);
     }
 
     #[test]
