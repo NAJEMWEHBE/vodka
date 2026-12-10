@@ -221,30 +221,35 @@ float4 main(PSInput inp) : SV_Target0
     if (useTonemap3D)
     {
         // Local exposure bilateral grid (row 0x3c0).
-        float localExp = 1.0f;
+        precise float localExp = 1.0f;
         float4 r3c0 = CB4(960);
         [branch]
         if (asuint(r3c0.x) != 0u)
         {
             float4 t40 = lutParamTex.Load(int3(4, 0, 0));
             const float EPS8 = 9.9999999392252902907785028219223e-09f;
-            float logExp  = log2(inp.tc0.z);
-            float logLuma = log2(EPS8 + luma);
-            float logMin  = log2(EPS8 + t40.y);
-            float logMax  = log2(EPS8 + t40.z);
-            float logSum  = logExp + logLuma;
-            float gridZ   = mad(0.96875f * (logLuma - logMin), rcp(max(EPS8, logMax - logMin)), 0.015625f);
+            precise float safeExp  = max(inp.tc0.z, 1e-6f);
+            precise float safeLuma = max(luma, 0.0f);
+            precise float safeMin  = max(t40.y, 0.0f);
+            precise float safeMax  = max(t40.z, 0.0f);
+            precise float logExp  = log2(safeExp);
+            precise float logLuma = log2(EPS8 + safeLuma);
+            precise float logMin  = log2(EPS8 + safeMin);
+            precise float logMax  = log2(EPS8 + safeMax);
+            precise float logSum  = logExp + logLuma;
+            precise float gridZ   = mad(0.96875f * (logLuma - logMin), rcp(max(EPS8, logMax - logMin)), 0.015625f);
 
             Texture3D<float4> gridTex = ResourceDescriptorHeap[view_slot(tabB, 1184u)];
             float2 grid = gridTex.Sample(s1, float3(uv, gridZ)).xy;
             Texture2D<float4> avgTex  = ResourceDescriptorHeap[view_slot(tabB, 928u)];
             float avgLog = avgTex.Sample(s1, uv).x;
 
-            float bilat = (grid.y < 0.001000000047497451305389404296875f) ? avgLog : (grid.x * rcp(grid.y));
-            float baseLog = mad(CB1(976), avgLog - bilat, bilat + logExp);
-            float t1 = 2.4739310741424560546875f + baseLog;
-            localExp = exp2(mad((t1 > 0.0f) ? r3c0.z : r3c0.y, t1,
-                                mad(r3c0.w, logSum - baseLog, -2.4739310741424560546875f - logSum)));
+            precise float bilat = (grid.y < 0.001000000047497451305389404296875f) ? avgLog : (grid.x * rcp(grid.y));
+            precise float baseLog = mad(CB1(976), avgLog - bilat, bilat + logExp);
+            precise float t1 = 2.4739310741424560546875f + baseLog;
+            precise float rawLocalExp = exp2(mad((t1 > 0.0f) ? r3c0.z : r3c0.y, t1,
+                                                 mad(r3c0.w, logSum - baseLog, -2.4739310741424560546875f - logSum)));
+            localExp = isfinite(rawLocalExp) ? clamp(rawLocalExp, 1e-4f, 65504.0f) : 1.0f;
         }
 
         // Bloom composite with blue-noise UV jitter.
@@ -267,15 +272,17 @@ float4 main(PSInput inp) : SV_Target0
         [branch]
         if (asuint(r520.y) != 0u)
         {
-            float p = r510.w;
+            precise float p = r510.w;
             [branch]
             if (p == 0.0f)
             {
                 color = r520.xxx;
             }
-            else
+            else if (r520.x > 0.0f)
             {
-                color = r520.x * exp2(p * log2(color * rcp(r520.x)));
+                precise float invPivot = rcp(r520.x);
+                precise float3 ratio = max(color * invPivot, 0.0f);
+                color = select(ratio > 0.0f, r520.x * exp2(p * log2(max(ratio, 1e-30f))), 0.0f);
             }
         }
 

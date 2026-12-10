@@ -12494,6 +12494,28 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn strict_fp_propagates_through_exposure_arithmetic_chain() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let ptr = s.m.global("in", f32t, 3);
+        let luma = s.m.load(b, ptr);
+        let k_scale = s.m.f32(0.25f32.to_bits());
+        let k_bias = s.m.f32(2.473931f32.to_bits());
+        let k_gain = s.m.f32(0.8f32.to_bits());
+        // Simulate log2(luma) -> scale -> add -> mul chain (4 hops from Log, opcode 23).
+        let log_v = s.op(b, "unary.f32", Attr::ReadNone, f32t, 23, &[luma]);
+        let scaled = s.m.bin(b, Bin::Mul, log_v, k_scale);
+        let shifted = s.m.bin(b, Bin::Add, scaled, k_bias);
+        let adapted = s.m.bin(b, Bin::Mul, shifted, k_gain);
+        s.m.terminate(b, Term::Ret);
+
+        let strict = s.m.strict_fp_insts();
+        let V::Inst(a_id) = adapted else { unreachable!() };
+        assert!(strict[a_id as usize], "downstream exposure arithmetic must stay strict IEEE");
+    }
+
+    #[test]
     fn post_shift_fixed_table_offset_hoists_duplicate_t252_loads() {
         let mut s = crate::emit::shader::Shader::new(false);
         let entry = s.entry;

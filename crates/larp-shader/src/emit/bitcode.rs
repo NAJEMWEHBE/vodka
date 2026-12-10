@@ -517,16 +517,34 @@ impl Module {
                                 }
                                 _ => false,
                             }
+                        } else if depth > 0 && name == "dx.op.binary.f32" {
+                            // 35 = FMax, 36 = FMin
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                Some(35 | 36) => {
+                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
+                                        || args.get(2).is_some_and(|&b| self.may_be_non_finite(b, depth - 1))
+                                }
+                                _ => false,
+                            }
+                        } else if depth > 0 && name == "dx.op.tertiary.f32" {
+                            // 46 = FMad
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                Some(46) => {
+                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
+                                        || args.get(2).is_some_and(|&b| self.may_be_non_finite(b, depth - 1))
+                                        || args.get(3).is_some_and(|&c| self.may_be_non_finite(c, depth - 1))
+                                }
+                                _ => false,
+                            }
                         } else {
                             false
                         }
                     }
-                    Op::Bin(Bin::Sub, a, b)
-                        if depth > 0
-                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && self.f32_value(*a) == Some(0.0) =>
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                        if depth > 0 && matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
                     {
-                        self.may_be_non_finite(*b, depth - 1)
+                        self.may_be_non_finite(*a, depth - 1)
+                            || self.may_be_non_finite(*b, depth - 1)
                     }
                     Op::Select(_, t, f) if depth > 0 => {
                         self.may_be_non_finite(*t, depth - 1)
@@ -583,8 +601,8 @@ impl Module {
                     }
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
                         if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                            && (self.may_be_non_finite(*a, 2)
-                                || self.may_be_non_finite(*b, 2)) =>
+                            && (self.may_be_non_finite(*a, 4)
+                                || self.may_be_non_finite(*b, 4)) =>
                     {
                         strict[i as usize] = true;
                     }
