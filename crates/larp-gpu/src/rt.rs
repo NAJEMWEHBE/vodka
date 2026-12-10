@@ -2844,20 +2844,53 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
-/// Keep the traversal preference consistent between sizing, builds and updates.
-fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ENABLED.get_or_init(|| {
-        !std::env::var("LARP_RT_FAST_TRACE").is_ok_and(|v| matches!(v.trim(), "0" | "off"))
-    });
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastTraceMode {
+    Off,
+    TopOnly,
+    All,
+}
+
+fn parse_fast_trace_mode(val: Option<&str>) -> FastTraceMode {
+    match val.map(str::trim) {
+        Some("0" | "off" | "OFF" | "false" | "FALSE") => FastTraceMode::Off,
+        Some("all" | "ALL" | "blas" | "BLAS") => FastTraceMode::All,
+        _ => FastTraceMode::TopOnly,
+    }
+}
+
+fn apply_fast_trace_flags(top: bool, flags: u32, mode: FastTraceMode) -> u32 {
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
-    if enabled && (top || flags & allow_update == 0) {
+    let apply = match mode {
+        FastTraceMode::Off => false,
+        FastTraceMode::TopOnly => top,
+        FastTraceMode::All => top || flags & allow_update == 0,
+    };
+    if apply {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
         let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
         (flags & !fast_build) | fast_trace
     } else {
         flags
     }
+}
+
+/// Keep the traversal preference consistent between sizing, builds and updates.
+/// Defaults to TLAS only so BLAS sizes stay within the title's allocated arena
+/// ranges (set `LARP_RT_FAST_TRACE=all` to also force fast-trace on static
+/// BLASes, or `0`/`off` to disable completely).
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static MODE: std::sync::OnceLock<FastTraceMode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| parse_fast_trace_mode(std::env::var("LARP_RT_FAST_TRACE").ok().as_deref()));
+    apply_fast_trace_flags(top, flags, mode)
+}
+
+/// Whether a structure remains eligible for `COMPACT` copies after a build or
+/// in-place update. In-place updates strip `ALLOW_COMPACTION` from the D3D12
+/// update call to avoid NVIDIA post-build hangs, while preserving the original
+/// build's compaction eligibility and compacted size record.
+fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -> bool {
+    (flags & ALLOW_COMPACTION != 0) || (updating && prev_compactable)
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -3580,8 +3613,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let (compacted, updated) =
-                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let (compacted, updated, prev_compactable) = if updating {
+                let prev = m.get(&job.dest);
+                (prev.and_then(|s| s.compacted.clone()), slot, prev.is_some_and(|s| s.compactable))
+            } else {
+                (slot, None, false)
+            };
+            let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
             put(
                 m,
                 job.dest,
@@ -3596,7 +3634,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     holds,
                     range,
                     ranges,
-                    compactable,
+                    compactable: stored_compactable,
                     compacted,
                     updated,
                 },
@@ -5567,5 +5605,41 @@ mod triangles_shader_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn fast_trace_defaults_to_tlas_only_and_preserves_blas_flags() {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+
+        assert_eq!(parse_fast_trace_mode(None), FastTraceMode::TopOnly);
+        assert_eq!(parse_fast_trace_mode(Some("0")), FastTraceMode::Off);
+        assert_eq!(parse_fast_trace_mode(Some("off")), FastTraceMode::Off);
+        assert_eq!(parse_fast_trace_mode(Some("all")), FastTraceMode::All);
+
+        // Default TopOnly: TLAS gets PREFER_FAST_TRACE; BLAS keeps title's original flags.
+        assert_eq!(apply_fast_trace_flags(true, fast_build, FastTraceMode::TopOnly), fast_trace);
+        assert_eq!(apply_fast_trace_flags(false, fast_build, FastTraceMode::TopOnly), fast_build);
+        assert_eq!(apply_fast_trace_flags(false, allow_update | fast_build, FastTraceMode::TopOnly), allow_update | fast_build);
+
+        // Off leaves everything unchanged.
+        assert_eq!(apply_fast_trace_flags(true, fast_build, FastTraceMode::Off), fast_build);
+
+        // Explicit All forces fast-trace on static BLASes too, but never on ALLOW_UPDATE BLASes.
+        assert_eq!(apply_fast_trace_flags(false, fast_build, FastTraceMode::All), fast_trace);
+        assert_eq!(apply_fast_trace_flags(false, allow_update | fast_build, FastTraceMode::All), allow_update | fast_build);
+    }
+
+    #[test]
+    fn in_place_update_preserves_prior_compactability() {
+        // Initial build with ALLOW_COMPACTION -> compactable.
+        assert!(compactable_after_build(ALLOW_COMPACTION, false, false));
+        // In-place update strips ALLOW_COMPACTION from D3D12 flags, but must keep prior compactability.
+        assert!(compactable_after_build(0, true, true));
+        // In-place update of a non-compactable BLAS stays non-compactable.
+        assert!(!compactable_after_build(0, true, false));
+        // Fresh non-compactable build stays non-compactable even if previous was compactable.
+        assert!(!compactable_after_build(0, false, true));
     }
 }

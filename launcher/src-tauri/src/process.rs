@@ -219,9 +219,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Clear only launcher-managed `LARP_*` variables so stale launcher settings
+    // cannot leak across runs while user diagnostic/tuning overrides (such as
+    // `LARP_RT_FAST_TRACE=0` or `LARP_SHADER_OPT=...`) remain honored (#66).
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().to_ascii_uppercase();
-        if name.starts_with("LARP_") {
+        if MANAGED_LARP_ENV_KEYS.contains(&name.as_str()) {
             child.env_remove(key);
         }
     }
@@ -894,6 +897,35 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     message
 }
 
+const MANAGED_LARP_ENV_KEYS: &[&str] = &[
+    "LARP_LOG",
+    "LARP_GAME_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_DATA_DIR",
+    "LARP_SHADER_REPLACE",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_MNK_BINDINGS",
+    "LARP_OVERLAY_THEME",
+    "LARP_MFG_UNLOCKER",
+    "LARP_DLSS_PRESET",
+    "LARP_DLSS_INT8",
+    "LARP_DLSS_INT8_DIR",
+    "LARP_OWNED",
+    "LARP_RT",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_LAZY_PIPELINES",
+    "LARP_PERF_OVERLAY",
+    "LARP_ULTRAWIDE",
+    "LARP_DS_TRIGGERS",
+    "LARP_DS_HAPTICS",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_LIGHTBAR",
+    "LARP_MIP_BIAS",
+    "LARP_DSTORAGE_CACHE_GB",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,5 +1052,15 @@ mod tests {
             resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn unmanaged_larp_env_keys_are_not_removed_by_launcher() {
+        assert!(!MANAGED_LARP_ENV_KEYS.contains(&"LARP_RT_FAST_TRACE"));
+        assert!(!MANAGED_LARP_ENV_KEYS.contains(&"LARP_SHADER_OPT"));
+        assert!(!MANAGED_LARP_ENV_KEYS.contains(&"LARP_ASYNC_COMPUTE"));
+        assert!(!MANAGED_LARP_ENV_KEYS.contains(&"LARP_NO_MODS"));
+        assert!(MANAGED_LARP_ENV_KEYS.contains(&"LARP_DLSS_INT8"));
+        assert!(MANAGED_LARP_ENV_KEYS.contains(&"LARP_CACHE_DIR"));
     }
 }
