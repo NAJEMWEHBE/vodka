@@ -188,17 +188,32 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
         .map(|most| most_now(generator, most))
 }
 
-/// The most frames DLSS generates to one of the title's as Streamline last
-/// said with its frame generation on (0: not said yet). [`prepare`] asks
-/// before the swap chain is made, when Streamline may not know.
+/// The most frames DLSS generates to one of the title's, the highest
+/// Streamline has said with its frame generation on (0: not said yet).
+/// [`prepare`] asks before the swap chain is made, when Streamline may not
+/// know. Only ever raised ([`raise_most`]).
 static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
+
+/// Takes `most`, a count Streamline just said, into `known` only where it
+/// is more: a transient 1 (or 0) on resume or on a first poll never lowers
+/// a 4x it said before.
+fn raise_most(known: &AtomicU32, most: u32) {
+    known.fetch_max(most, Relaxed);
+}
 
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
 /// Streamline has said since.
 fn most_now(generator: Generator, offered: u32) -> u32 {
-    match (generator, DLSS_MOST.load(Relaxed)) {
-        (Generator::Dlss, said) if said != 0 => said.min(MOST_GENERATED),
-        _ => offered,
+    most_for(generator, offered, DLSS_MOST.load(Relaxed))
+}
+
+/// For DLSS the more of `offered` and `said` (what Streamline has said,
+/// 0 not yet), held to [`MOST_GENERATED`]: a later lower report never takes
+/// back an offered multiplier. For FSR `offered`.
+fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
+    match generator {
+        Generator::Dlss => offered.max(said).min(MOST_GENERATED),
+        Generator::Fsr => offered,
     }
 }
 
@@ -1928,11 +1943,11 @@ pub(crate) fn streamline_before_present(
 
     if !state.probed_most {
         state.probed_most = true;
-        if let Some((_, _, most)) = crate::streamline::dlssg_state(Some(size)) {
-            if most != 0 {
-                DLSS_MOST.store(most, Relaxed);
-                tracing::info!(most, size = ?size, "Streamline: DLSS-G max generated frames probed");
-            }
+        if let Some((_, _, most)) = crate::streamline::dlssg_state(Some(size))
+            && most != 0
+        {
+            raise_most(&DLSS_MOST, most);
+            tracing::info!(most, size = ?size, "Streamline: DLSS-G max generated frames probed");
         }
     }
 
@@ -2007,9 +2022,7 @@ pub(crate) fn streamline_after_present(size: [u32; 2]) {
         0
     };
     crate::overlay::perf::presented_more(u64::from(extra));
-    if most != 0 {
-        DLSS_MOST.store(most, Relaxed);
-    }
+    raise_most(&DLSS_MOST, most);
     static STATUS: AtomicU32 = AtomicU32::new(0);
     if STATUS.swap(status, Relaxed) != status {
         tracing::warn!(
@@ -2176,7 +2189,35 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, StreamlineProjection, copy_slot, mul};
+    use super::{
+        Arc, AtomicU32, COPY_SLOTS, CopySlot, Generator, MOST_GENERATED, Relaxed, StreamlineProjection, copy_slot,
+        most_for, mul, raise_most,
+    };
+
+    #[test]
+    fn most_for_never_downgrades_the_offered_dlss_multiplier() {
+        assert_eq!(most_for(Generator::Dlss, 3, 1), 3, "a transient 1 on resume or first poll keeps an offered 4x");
+        assert_eq!(most_for(Generator::Dlss, 1, 3), 3, "Streamline saying 4x later raises an offered 2x");
+        assert_eq!(most_for(Generator::Dlss, 3, 0), 3, "not said yet keeps what was offered");
+        assert_eq!(most_for(Generator::Dlss, 1, 9), MOST_GENERATED, "held to MOST_GENERATED");
+        assert_eq!(most_for(Generator::Dlss, 9, 1), MOST_GENERATED, "held to MOST_GENERATED");
+        assert_eq!(most_for(Generator::Fsr, 1, 3), 1, "FSR ignores what Streamline said");
+    }
+
+    #[test]
+    fn a_known_most_is_never_lowered_by_a_later_report() {
+        let most = AtomicU32::new(0);
+        raise_most(&most, 0);
+        assert_eq!(most.load(Relaxed), 0, "not said yet");
+        raise_most(&most, 1);
+        assert_eq!(most.load(Relaxed), 1);
+        raise_most(&most, 3);
+        assert_eq!(most.load(Relaxed), 3, "more is taken");
+        raise_most(&most, 1);
+        assert_eq!(most.load(Relaxed), 3, "a transient 1 on resume keeps 4x");
+        raise_most(&most, 0);
+        assert_eq!(most.load(Relaxed), 3, "a 0 (not known) keeps 4x");
+    }
 
     #[test]
     fn input_copy_pool_uses_only_idle_slots() {
