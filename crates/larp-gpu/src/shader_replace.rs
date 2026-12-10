@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    USER_GROUP_BASE, USER_ZERO, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -250,7 +250,29 @@ const RETIRED: &[&str] = &[
     "89a622617919c92a.mesh",
     "a6a6702e5c2a8ba9.mesh",
     "b7a81f5b96f4ca93.mesh",
+    // Issue #109: orphaned foliage pixel replacements paired with the retired foliage mesh shaders.
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
 ];
+
+/// Opt-in override (`LARP_NVIDIA_GFX_REPLACE=1`) to allow static graphics-stage
+/// shader replacements on NVIDIA even when the translated shader carries
+/// `USER_ZERO` (#2811). Off by default so NVIDIA keeps `#2811` root-constant
+/// safety until replacements index `UserData` through `USER_ZERO`.
+fn allow_nvidia_graphics_replace() -> bool {
+    static ALLOW: OnceLock<bool> = OnceLock::new();
+    *ALLOW.get_or_init(|| {
+        std::env::var("LARP_NVIDIA_GFX_REPLACE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    })
+}
+
+/// Whether a static replacement for `stage` must be skipped so the translated
+/// shader's `USER_ZERO` (#2811) NVIDIA root-constant workaround stays in effect.
+fn skip_for_nvidia_user_zero(stage: &str, host_has_user_zero: bool, allow_override: bool) -> bool {
+    !allow_override && host_has_user_zero && stage != "compute"
+}
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
 fn retired(name: &str) -> bool {
@@ -643,6 +665,17 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    let has_user_zero = host.user_data.iter().any(|u| u.root == RootType::Other(USER_ZERO));
+    if skip_for_nvidia_user_zero(stage, has_user_zero, allow_nvidia_graphics_replace()) {
+        tracing::info!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement skipped on NVIDIA: static graphics replacement bypasses USER_ZERO (#2811); \
+             keeping translation (set LARP_NVIDIA_GFX_REPLACE=1 to override)"
+        );
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -881,15 +914,27 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplacementHash, key, retired};
+    use super::{ReplacementHash, key, retired, skip_for_nvidia_user_zero};
 
     #[test]
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("64ea0f3428db6a24.pixel.dxil"));
+        assert!(retired("6539386abadf88c7.pixel.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
+    }
+
+    #[test]
+    fn nvidia_user_zero_skips_static_graphics_replacements_only() {
+        for stage in ["pixel", "mesh", "vertex", "amplification", "geometry"] {
+            assert!(skip_for_nvidia_user_zero(stage, true, false));
+            assert!(!skip_for_nvidia_user_zero(stage, false, false));
+            assert!(!skip_for_nvidia_user_zero(stage, true, true));
+        }
+        assert!(!skip_for_nvidia_user_zero("compute", true, false));
     }
 
     #[test]
