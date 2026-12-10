@@ -751,6 +751,23 @@ impl Runner {
     }
 }
 
+fn extract_last_crash_entry(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let start = lines
+        .iter()
+        .rposition(|line| line.starts_with("unix time "))
+        .unwrap_or_else(|| lines.len().saturating_sub(48));
+    let end = (start + 80).min(lines.len());
+    lines[start..end].join("\n")
+}
+
+fn is_title_watchdog(lower: &str) -> bool {
+    lower.contains("+0x2215c35") || lower.contains("+0x23cf683")
+}
+
 fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
     let mut candidates = Vec::new();
     if !data_dir.as_os_str().is_empty() {
@@ -773,9 +790,7 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
     let Ok(text) = fs::read_to_string(&path) else {
         return String::new();
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(24);
-    lines[start..].join("\n")
+    extract_last_crash_entry(&text)
 }
 
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
@@ -816,7 +831,9 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
         }
         0xC000_0005 => {
-            if lower.contains("amdxc64.dll") {
+            if is_title_watchdog(&lower) {
+                "30-Second Hang Watchdog (0xC0000005): The title stopped producing frames for 30s and triggered its watchdog fault. During first-time shader compile, click Play again (compiled shaders are kept). If this happened mid-session, check stalls.log and crashes.log in Open Logs Folder.".into()
+            } else if lower.contains("amdxc64.dll") {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
@@ -841,7 +858,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Game Assertion (0x80000003): Series S does not support Native/DLAA upscaler mode. Set Upscaler Mode to Quality or Performance.".into()
             } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
-            } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
+            } else if is_title_watchdog(&lower) {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
             } else {
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
@@ -1020,5 +1037,25 @@ mod tests {
             resolve_mfg_unlocker(&root, &game, &launch, true).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn watchdog_null_write_0xc0000005_is_classified_as_watchdog() {
+        let tail = "unix time 1765300000\nlarp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x2215c35 (write 0x0: unmapped)\n";
+        let msg = diagnose_exit_code(Kind::Play, Some(0xC000_0005u32 as i32), tail);
+        assert!(msg.contains("30-Second Hang Watchdog"), "got: {msg}");
+        assert!(msg.contains("stalls.log"), "got: {msg}");
+        assert!(!msg.contains(".rpf"), "must not blame .rpf files: {msg}");
+    }
+
+    #[test]
+    fn extract_last_crash_entry_keeps_header_above_40_frame_backtrace() {
+        let mut log = String::from("unix time 100\nold crash\nunix time 200\nlarp: unhandled exception 0xc0000005 at larp-image-0.dll+0x2215c35\n");
+        for i in 0..40 {
+            log.push_str(&format!("  #{i:02} 0x00007ff00000{:04x}\n", i));
+        }
+        let extracted = extract_last_crash_entry(&log);
+        assert!(extracted.contains("+0x2215c35"), "header must survive 40 frames: {extracted}");
+        assert!(!extracted.contains("old crash"), "previous entry should be excluded");
     }
 }

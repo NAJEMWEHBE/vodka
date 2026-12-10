@@ -271,13 +271,55 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
+                    if should_dump_stacks(said) {
+                        stacks("no frame begun");
                     }
                 }
             }
         });
     });
+}
+
+/// Dump every thread's stack at the first stall report (`said == 1`, 20 s by
+/// default) so stacks are captured before the title's 30 s watchdog terminates
+/// the process (#122).
+fn should_dump_stacks(said: u32) -> bool {
+    said == 1
+}
+
+/// Pure formatter for the lock-free resource snapshot appended to stall logs.
+fn format_stall_resources(
+    card_mb: u64,
+    pc_mb: u64,
+    texheap_taken_mb: Option<u64>,
+    texheap_total_mb: Option<u64>,
+    avail_ram_mb: Option<u64>,
+    avail_commit_mb: Option<u64>,
+    pipelines_making: u64,
+) -> String {
+    let tex = match (texheap_taken_mb, texheap_total_mb) {
+        (Some(t), Some(h)) => format!("texheap {t}/{h} MB"),
+        _ => "texheap n/a".to_owned(),
+    };
+    let ram = avail_ram_mb.map_or_else(|| "n/a".to_owned(), |m| format!("{m} MB"));
+    let commit = avail_commit_mb.map_or_else(|| "n/a".to_owned(), |m| format!("{m} MB"));
+    format!(
+        "resources: card {card_mb} MB, pc {pc_mb} MB, {tex}, avail_ram {ram}, avail_commit {commit}, pipelines_making {pipelines_making}"
+    )
+}
+
+fn resource_snapshot_line() -> String {
+    let acc = crate::hostmem::now();
+    let card_mb = acc.total(crate::hostmem::Place::Card) >> 20;
+    let pc_mb = acc.total(crate::hostmem::Place::Pc) >> 20;
+    let (tex_taken, tex_total) = match crate::texheap::bytes() {
+        Some([heaps, taken]) => (Some(taken >> 20), Some(heaps >> 20)),
+        None => (None, None),
+    };
+    let avail_ram = crate::host::available_physical_ram().map(|b| b >> 20);
+    let avail_commit = crate::host::available_commit_headroom().map(|b| b >> 20);
+    let making = crate::pipeline::making();
+    format_stall_resources(card_mb, pc_mb, tex_taken, tex_total, avail_ram, avail_commit, making)
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
@@ -376,6 +418,7 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
+    let resources = resource_snapshot_line();
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
@@ -385,13 +428,40 @@ pub(crate) fn say(why: &str) {
             std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
         {
             let _ = writeln!(file, "{head}");
+            let _ = writeln!(file, "  {resources}");
             for line in lines.iter().chain(&queues) {
                 let _ = writeln!(file, "  {line}");
             }
         }
     }
     tracing::warn!("{head}");
+    tracing::warn!("  stall: {resources}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_stall_resources, should_dump_stacks};
+
+    #[test]
+    fn stacks_dump_at_first_stall_report_before_30s_watchdog() {
+        assert!(!should_dump_stacks(0));
+        assert!(should_dump_stacks(1));
+        assert!(!should_dump_stacks(2));
+    }
+
+    #[test]
+    fn format_stall_resources_includes_all_metrics() {
+        let line = format_stall_resources(6144, 1024, Some(2048), Some(3072), Some(8192), Some(12288), 3);
+        assert_eq!(
+            line,
+            "resources: card 6144 MB, pc 1024 MB, texheap 2048/3072 MB, avail_ram 8192 MB, avail_commit 12288 MB, pipelines_making 3"
+        );
+        let na = format_stall_resources(0, 0, None, None, None, None, 0);
+        assert!(na.contains("texheap n/a"));
+        assert!(na.contains("avail_ram n/a"));
+        assert!(na.contains("avail_commit n/a"));
     }
 }
