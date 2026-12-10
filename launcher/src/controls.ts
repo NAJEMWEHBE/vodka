@@ -32,9 +32,9 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'cacheDir',
-    label: 'Shader Cache Directory',
+    label: 'Cache Directory (Shaders & DirectStorage)',
     shortLabel: 'Cache',
-    help: 'Compiled shaders and pipeline cache',
+    help: 'Compiled shaders, pipeline cache, and DirectStorage disk cache',
   },
   {
     key: 'bindings',
@@ -164,9 +164,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'subrenderWorkers',
     label: 'Subrender Workers',
-    description: 'Command recording threads. Recommended: 5–8 workers.',
+    description: 'Command recording threads (5 = title default, 8 max).',
     control: 'select',
-    choices: pairChoices(...Array.from({ length: 16 }, (_, i) => String(i + 1))),
+    choices: pairChoices('5', '6', '7', '8'),
   },
   {
     key: 'dlssPreset',
@@ -218,7 +218,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dstorageCacheGb',
     label: 'DirectStorage Cache Cap',
-    description: 'Maximum decoded data kept in the DirectStorage disk cache.',
+    description: 'Maximum decoded data kept in the DirectStorage disk cache (stored in Cache Directory under Settings -> Game & Paths).',
     control: 'integer',
     min: 0,
     placeholder: '256',

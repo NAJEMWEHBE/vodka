@@ -143,6 +143,12 @@ if ($SkipBuild) {
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
 
+    $pnpmCmd = Get-Command pnpm -ErrorAction SilentlyContinue | Select-Object -First 1
+    $corepackCmd = if (-not $pnpmCmd) { Get-Command corepack -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }
+    if (-not $pnpmCmd -and -not $corepackCmd) {
+        throw "pnpm not found on PATH (and corepack is unavailable). Install pnpm or run 'corepack enable' before building a release."
+    }
+
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
@@ -155,8 +161,13 @@ if ($SkipBuild) {
     } { cargo build --release --locked -p larp --target $targetTriple }
 
     # vodka-launcher.exe: the web UI, then the Tauri program that embeds it.
-    Invoke-Build $launcherDir @{} { pnpm install --frozen-lockfile }
-    Invoke-Build $launcherDir @{} { pnpm build }
+    if ($pnpmCmd) {
+        Invoke-Build $launcherDir @{} { & $pnpmCmd.Source install --frozen-lockfile }
+        Invoke-Build $launcherDir @{} { & $pnpmCmd.Source build }
+    } else {
+        Invoke-Build $launcherDir @{} { & $corepackCmd.Source pnpm install --frozen-lockfile }
+        Invoke-Build $launcherDir @{} { & $corepackCmd.Source pnpm build }
+    }
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null

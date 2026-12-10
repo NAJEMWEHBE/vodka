@@ -188,7 +188,13 @@ impl Config {
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
-                if migrate_core_exe(&mut config.paths, beside.as_deref()) {
+                let mut migrated = migrate_core_exe(&mut config.paths, beside.as_deref());
+                let clamped_workers = config.launch.subrender_workers.clamp(5, 8);
+                if clamped_workers != config.launch.subrender_workers {
+                    config.launch.subrender_workers = clamped_workers;
+                    migrated = true;
+                }
+                if migrated {
                     let _ = config.save(base);
                 }
                 Ok(config)
@@ -251,8 +257,8 @@ impl Config {
             "Mip bias must be a finite number"
         );
         ensure!(
-            (1..=16).contains(&options.subrender_workers),
-            "Subrender workers must be between 1 and 16"
+            (5..=8).contains(&options.subrender_workers),
+            "Subrender workers must be between 5 and 8"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -478,5 +484,26 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
         );
+    }
+
+    #[test]
+    fn subrender_workers_validates_5_to_8_and_clamps_legacy_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        for w in 5..=8 {
+            config.launch.subrender_workers = w;
+            config.validate().unwrap();
+        }
+        for bad in [1, 4, 9, 15, 16] {
+            config.launch.subrender_workers = bad;
+            assert!(config.validate().is_err(), "worker count {bad} should be rejected");
+        }
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r#"{"launch": {"subrenderWorkers": 15}}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.subrender_workers, 8);
     }
 }

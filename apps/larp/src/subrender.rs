@@ -740,20 +740,35 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+/// Pure parser for `LARP_SUBRENDER_WORKERS`: clamps values above `most` to
+/// `most` (instead of dropping back to `BUILT`), and falls back to `BUILT`
+/// (`None`) for values below `BUILT` or invalid text (#95).
+fn parse_asked(text: Option<&str>, most: usize) -> Option<usize> {
+    let Some(text) = text else {
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
         Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
+        Ok(n) if n > most => {
+            tracing::warn!(
+                "recording threads: LARP_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}"
+            );
+            (most > BUILT).then_some(most)
+        }
         _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+            tracing::warn!(
+                "recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}"
+            );
             None
         }
     }
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+fn asked(most: usize) -> Option<usize> {
+    parse_asked(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -915,4 +930,21 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod asked_tests {
+    use super::parse_asked;
+
+    #[test]
+    fn parse_asked_clamps_values_above_max_instead_of_falling_back_to_five() {
+        assert_eq!(parse_asked(None, 8), Some(8));
+        assert_eq!(parse_asked(Some("5"), 8), None);
+        assert_eq!(parse_asked(Some("6"), 8), Some(6));
+        assert_eq!(parse_asked(Some("8"), 8), Some(8));
+        assert_eq!(parse_asked(Some("15"), 8), Some(8));
+        assert_eq!(parse_asked(Some("16"), 8), Some(8));
+        assert_eq!(parse_asked(Some("4"), 8), None);
+        assert_eq!(parse_asked(Some("invalid"), 8), None);
+    }
 }
