@@ -1212,6 +1212,22 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    fn has_work(&mut self) -> bool {
+        while let Some(front) = self.requested.front() {
+            if front.queue_state.load(Ordering::Relaxed) == REQUESTED {
+                return true;
+            }
+            self.requested.pop_front();
+        }
+        while let Some(front) = self.queued.front() {
+            if front.queue_state.load(Ordering::Relaxed) == QUEUED {
+                return true;
+            }
+            self.queued.pop_front();
+        }
+        false
+    }
+
     fn pop(&mut self) -> Option<Arc<Pending>> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
@@ -1251,14 +1267,51 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+/// Waits until a pipeline is queued, then acquires a compile slot from `gate`,
+/// and finally pops one pipeline — dropping the slot and re-waiting if another
+/// worker or a title thread (`claim`) took the last pipeline meanwhile.
+///
+/// Holding no slot while parked on an empty queue guarantees two things:
+/// 1. Idle workers never hold slots across headroom drops (so the next burst
+///    immediately respects `allowed()`).
+/// 2. Idle workers never spin on [`SLOT_POLL`] while no work is queued.
+/// And waiting for a slot before popping guarantees a worker blocked on commit
+/// headroom never holds a claimed pipeline that a title thread could compile
+/// itself (`claim`).
+fn take_next_with_slot<'a, T>(
+    gate: &'a SlotGate,
+    allowed: impl Fn() -> usize,
+    mut wait_for_work: impl FnMut() -> bool,
+    mut try_pop: impl FnMut() -> Option<T>,
+) -> Option<(SlotGuard<'a>, T)> {
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        if !wait_for_work() {
+            return None;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        let slot = gate.take(&allowed);
+        if let Some(item) = try_pop() {
+            return Some((slot, item));
+        }
+        // Another worker or a title thread (`claim`) took the last item
+        // while we waited for a slot; release the slot before re-parking.
+        drop(slot);
     }
+}
+
+fn next_with_slot() -> (SlotGuard<'static>, Arc<Pending>) {
+    take_next_with_slot(
+        &SLOTS,
+        || compile_slots_now(WORKERS.load(Ordering::Relaxed) as usize),
+        || {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            while !queue.has_work() {
+                queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+            true
+        },
+        || QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop(),
+    )
+    .expect("production queue wait never closes")
 }
 
 /// How many workers make pipelines: three quarters of the logical
@@ -1315,9 +1368,10 @@ pub(crate) fn effective_compile_slots(max_workers: usize, commit_headroom: Optio
 const SLOT_POLL: Duration = Duration::from_millis(250);
 
 /// The workers compiling now, of those [`effective_compile_slots`] allows.
-/// A worker takes a slot before it takes a pipeline from the queue
-/// ([`next`]), so a worker waiting for one holds no pipeline a title
-/// thread could make itself ([`claim`]). Title threads take none.
+/// A worker waits for queued work first (holding no slot while idle), then
+/// takes a slot before popping a pipeline ([`next_with_slot`]), so a worker
+/// waiting for a slot holds no pipeline a title thread could make itself
+/// ([`claim`]). Title threads take none.
 struct SlotGate {
     in_use: Mutex<usize>,
     freed: Condvar,
@@ -1343,23 +1397,26 @@ impl SlotGate {
         *in_use = in_use.saturating_sub(1);
         self.freed.notify_one();
     }
+
+    fn take(&self, allowed: impl Fn() -> usize) -> SlotGuard<'_> {
+        self.acquire(allowed);
+        SlotGuard(self)
+    }
+
+    #[cfg(test)]
+    fn in_use_count(&self) -> usize {
+        *self.in_use.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 static SLOTS: SlotGate = SlotGate::new();
 
-/// A slot taken ([`SlotGate::acquire`]), given back when dropped.
-struct Slot;
+/// A slot taken ([`SlotGate::take`]), given back when dropped.
+struct SlotGuard<'a>(&'a SlotGate);
 
-impl Slot {
-    fn take() -> Slot {
-        SLOTS.acquire(|| compile_slots_now(WORKERS.load(Ordering::Relaxed) as usize));
-        Slot
-    }
-}
-
-impl Drop for Slot {
+impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        SLOTS.release();
+        self.0.release();
     }
 }
 
@@ -1467,9 +1524,7 @@ fn workers() -> bool {
                     sync_worker_priority(bulk_building(), &mut current_bulk);
                     loop {
                         let asked = Instant::now();
-                        // Before the pipeline is taken ([`SlotGate`]).
-                        let slot = Slot::take();
-                        let p = next();
+                        let (slot, p) = next_with_slot();
                         sync_worker_priority(bulk_building(), &mut current_bulk);
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
@@ -1592,5 +1647,194 @@ mod tests {
         // Nothing released: the commit headroom came back.
         allowed.store(2, Ordering::Relaxed);
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn idle_workers_hold_no_slots_respect_headroom_drop_and_do_not_poll_when_empty() {
+        let workers = 8usize;
+        let gate = Arc::new(SlotGate::new());
+        let queue: Arc<(Mutex<(VecDeque<usize>, bool)>, Condvar)> =
+            Arc::new((Mutex::new((VecDeque::new(), false)), Condvar::new()));
+        let allowed = Arc::new(AtomicUsize::new(workers));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let in_make = Arc::new(AtomicUsize::new(0));
+        let peak_in_make = Arc::new(AtomicUsize::new(0));
+        let parked = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            let (gate, queue, allowed, polls, in_make, peak, parked, done) = (
+                Arc::clone(&gate),
+                Arc::clone(&queue),
+                Arc::clone(&allowed),
+                Arc::clone(&polls),
+                Arc::clone(&in_make),
+                Arc::clone(&peak_in_make),
+                Arc::clone(&parked),
+                Arc::clone(&done),
+            );
+            handles.push(std::thread::spawn(move || loop {
+                let got = take_next_with_slot(
+                    &gate,
+                    || {
+                        polls.fetch_add(1, Ordering::Relaxed);
+                        allowed.load(Ordering::Relaxed)
+                    },
+                    || {
+                        let (m, cv) = &*queue;
+                        let mut q = m.lock().unwrap();
+                        while q.0.is_empty() && !q.1 {
+                            parked.fetch_add(1, Ordering::SeqCst);
+                            q = cv.wait(q).unwrap();
+                            parked.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        !q.0.is_empty()
+                    },
+                    || queue.0.lock().unwrap().0.pop_front(),
+                );
+                let Some((slot, _job)) = got else {
+                    break;
+                };
+                let cur = in_make.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(25));
+                in_make.fetch_sub(1, Ordering::SeqCst);
+                done.fetch_add(1, Ordering::SeqCst);
+                drop(slot);
+            }));
+        }
+
+        // Wait for all workers to park idle on the empty queue.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while parked.load(Ordering::SeqCst) < workers {
+            assert!(Instant::now() < deadline, "workers did not park");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            gate.in_use_count(),
+            0,
+            "idle workers must not hold compile slots while parked on an empty queue"
+        );
+
+        // Commit headroom drops so only 1 compile is allowed at a time.
+        allowed.store(1, Ordering::SeqCst);
+
+        // Push a burst of 8 pipelines.
+        {
+            let (m, cv) = &*queue;
+            let mut q = m.lock().unwrap();
+            for i in 0..workers {
+                q.0.push_back(i);
+                cv.notify_one();
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while done.load(Ordering::SeqCst) < workers {
+            assert!(Instant::now() < deadline, "burst did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            peak_in_make.load(Ordering::SeqCst),
+            1,
+            "burst after idle must respect lowered commit-headroom slot cap"
+        );
+
+        // Wait for all workers to settle back into parked idle, then verify zero polling.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while parked.load(Ordering::SeqCst) < workers || gate.in_use_count() != 0 {
+            assert!(Instant::now() < deadline, "workers did not drain back to idle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let polls_before = polls.load(Ordering::Relaxed);
+        std::thread::sleep(SLOT_POLL + Duration::from_millis(150));
+        let idle_polls = polls.load(Ordering::Relaxed) - polls_before;
+        assert_eq!(idle_polls, 0, "idle workers must not poll headroom while queue is empty");
+
+        // Shut down cleanly.
+        {
+            let (m, cv) = &*queue;
+            m.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn waiting_for_slot_leaves_queued_item_claimable_and_releases_slot_on_empty_pop() {
+        let gate = Arc::new(SlotGate::new());
+        let queue: Arc<(Mutex<(VecDeque<usize>, bool)>, Condvar)> =
+            Arc::new((Mutex::new((VecDeque::new(), false)), Condvar::new()));
+        let parked = Arc::new(AtomicUsize::new(0));
+        let popped = Arc::new(AtomicUsize::new(0));
+
+        // Hold the sole compile slot so the worker blocks waiting for a slot.
+        let held = gate.take(|| 1);
+
+        let (g, q, pk, pp) =
+            (Arc::clone(&gate), Arc::clone(&queue), Arc::clone(&parked), Arc::clone(&popped));
+        let handle = std::thread::spawn(move || loop {
+            let got = take_next_with_slot(
+                &g,
+                || 1,
+                || {
+                    let (m, cv) = &*q;
+                    let mut lock = m.lock().unwrap();
+                    while lock.0.is_empty() && !lock.1 {
+                        pk.fetch_add(1, Ordering::SeqCst);
+                        lock = cv.wait(lock).unwrap();
+                        pk.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    !lock.0.is_empty()
+                },
+                || q.0.lock().unwrap().0.pop_front(),
+            );
+            let Some((slot, _)) = got else {
+                break;
+            };
+            pp.fetch_add(1, Ordering::SeqCst);
+            drop(slot);
+        });
+
+        // Wait until worker is parked idle.
+        while parked.load(Ordering::SeqCst) < 1 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Push one item; worker wakes and blocks waiting for the compile slot.
+        {
+            let (m, cv) = &*queue;
+            m.lock().unwrap().0.push_back(42);
+            cv.notify_one();
+        }
+        // Wait until worker left the queue wait (now blocked on SlotGate).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while parked.load(Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Give the worker a moment to enter SlotGate::acquire.
+        std::thread::sleep(Duration::from_millis(30));
+
+        // A title thread claims the item while the worker is still waiting for a slot.
+        let claimed = queue.0.lock().unwrap().0.pop_front();
+        assert_eq!(claimed, Some(42), "queued item must stay claimable while worker waits for slot");
+
+        // Release the held slot; worker must see empty pop, drop slot, and re-park idle.
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while parked.load(Ordering::SeqCst) < 1 || gate.in_use_count() != 0 {
+            assert!(Instant::now() < deadline, "worker did not re-park cleanly");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(popped.load(Ordering::SeqCst), 0);
+
+        {
+            let (m, cv) = &*queue;
+            m.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        handle.join().unwrap();
     }
 }
