@@ -212,6 +212,10 @@ pub fn run(
         }
     }
     let _pad_release = PadReleaseGuard;
+    // The display stays on while the title runs (a pad does not count as
+    // input to the host's idle timers); on this thread, which waits for
+    // the title's main thread, since the request is per thread.
+    let _awake = larp_hle::modules::lifecycle::DisplayAwakeGuard::enter();
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.

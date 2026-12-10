@@ -13931,6 +13931,11 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        // The window is gone (destroyed, or closed with the title ending):
+        // neither Streamline nor DXGI is asked to present to it.
+        if window_lost() {
+            return None;
+        }
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -13980,6 +13985,13 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        // A handle that is no longer a window (destroyed without our
+        // procedure hearing of it): lost, before any resize or present.
+        // SAFETY: a plain query; any value is a valid argument.
+        let alive = unsafe { IsWindow(Some(p.hwnd)) }.as_bool();
+        if !present_gate(&WINDOW_LOST, alive, || notify_window_lost("the window is no longer a window")) {
+            return None;
+        }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -14359,6 +14371,11 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::overlay::perf::presented();
     if result.0 == 0 {
         return;
+    }
+    // A failure because the window is gone ends the title once, instead
+    // of failing the same way every frame.
+    if present_lost_window(result.0, shown_alive()) {
+        lose_window("a present failed and the window is gone");
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -14935,6 +14952,132 @@ pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lp
     WINDOW_INPUT.get().and_then(|f| f(hwnd, message, wparam, lparam))
 }
 
+/// `SC_SCREENSAVE`: the system is about to start the screen saver.
+const SC_SCREENSAVE: u32 = 0xF140;
+
+/// What a window procedure does with a message about its window's life
+/// ([`window_life`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowLife {
+    /// Not one of these: handled as before.
+    Pass,
+    /// A close (the close button, Alt+F4, a `WM_CLOSE` sent): the title
+    /// ends as the console ends it; the window is not destroyed.
+    EndTitle,
+    /// The screen saver or the monitor going off while the display is
+    /// kept awake: refused (the procedure returns 0).
+    Swallow,
+    /// The window the picture is shown in is being destroyed
+    /// ([`window_destroyed`]); the message still goes on.
+    Destroyed,
+}
+
+/// What `message` means for the window's life. `shown`: the window is the
+/// one the picture is shown in; `awake`: the display is kept awake while
+/// the title runs.
+pub fn window_life(message: u32, wparam: usize, lparam: isize, shown: bool, awake: bool) -> WindowLife {
+    // The low four bits of a system command are the system's own.
+    let command = (message == WM_SYSCOMMAND).then_some(wparam as u32 & 0xFFF0);
+    match (message, command) {
+        (WM_CLOSE, _) | (_, Some(SC_CLOSE)) => WindowLife::EndTitle,
+        // The monitor coming back on (-1) is never refused.
+        (_, Some(SC_SCREENSAVE)) if awake => WindowLife::Swallow,
+        (_, Some(SC_MONITORPOWER)) if awake && lparam != -1 => WindowLife::Swallow,
+        (WM_DESTROY | WM_NCDESTROY, _) if shown => WindowLife::Destroyed,
+        _ => WindowLife::Pass,
+    }
+}
+
+/// Whether `hwnd` is the window the picture is shown in.
+pub fn shows_picture(hwnd: *mut std::ffi::c_void) -> bool {
+    !hwnd.is_null() && SHOWN_IN.load(Ordering::Acquire) == hwnd as usize
+}
+
+/// Set once the window the picture is shown in is gone (destroyed, or no
+/// longer a window): nothing is presented after.
+static WINDOW_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the runtime does when the picture's window is lost (`larp-hle`:
+/// ends the title, as closing its window does).
+static ON_WINDOW_LOST: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what losing the picture's window does, once.
+pub fn on_window_lost(f: fn()) {
+    let _ = ON_WINDOW_LOST.set(f);
+}
+
+/// Whether the picture's window is lost.
+pub(crate) fn window_lost() -> bool {
+    WINDOW_LOST.load(Ordering::Acquire)
+}
+
+/// For the procedure of the picture's window, on `WM_DESTROY` (and
+/// `WM_NCDESTROY`): nothing more is presented to it, and the runtime is
+/// told once. Atomics only: the render thread may be inside DXGI with the
+/// presenter locked. Whether `hwnd` was the picture's window.
+pub fn window_destroyed(hwnd: *mut std::ffi::c_void) -> bool {
+    if !forget_shown(&SHOWN_IN, hwnd as usize) {
+        return false;
+    }
+    lose_window("the window was destroyed");
+    true
+}
+
+/// Clears `shown` if it holds `hwnd`; whether it did.
+fn forget_shown(shown: &std::sync::atomic::AtomicUsize, hwnd: usize) -> bool {
+    hwnd != 0 && shown.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+/// Marks the window lost; `true` only the first time.
+fn mark_lost(lost: &std::sync::atomic::AtomicBool) -> bool {
+    !lost.swap(true, Ordering::AcqRel)
+}
+
+/// Marks the picture's window lost and, the first time, says why and tells
+/// the runtime ([`on_window_lost`]).
+fn lose_window(why: &'static str) {
+    if mark_lost(&WINDOW_LOST) {
+        notify_window_lost(why);
+    }
+}
+
+fn notify_window_lost(why: &'static str) {
+    tracing::warn!("window: {why}; nothing more is presented and the title ends");
+    if let Some(f) = ON_WINDOW_LOST.get() {
+        f();
+    }
+}
+
+/// Whether a frame is presented: not once the window is lost, nor to a
+/// handle that is no longer a window (`alive`), in which case the window
+/// is marked lost and `stop` runs, the first time only.
+fn present_gate(lost: &std::sync::atomic::AtomicBool, alive: bool, stop: impl FnOnce()) -> bool {
+    if lost.load(Ordering::Acquire) {
+        return false;
+    }
+    if alive {
+        return true;
+    }
+    if mark_lost(lost) {
+        stop();
+    }
+    false
+}
+
+/// Whether a Present's result says the window has gone: a failure while
+/// the picture's window is no longer a window. Status codes (occluded,
+/// for a minimized or covered window) are not failures.
+fn present_lost_window(result: i32, alive: bool) -> bool {
+    result < 0 && !alive
+}
+
+/// Whether the picture's window is still a window.
+fn shown_alive() -> bool {
+    let shown = SHOWN_IN.load(Ordering::Acquire);
+    // SAFETY: a plain query; any value is a valid argument.
+    shown != 0 && unsafe { IsWindow(Some(HWND(shown as *mut _))) }.as_bool()
+}
+
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -14961,6 +15104,25 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // As the title's window (`larp-hle` lifecycle): a close ends the title
+    // (through [`on_window_lost`]) instead of destroying the window under
+    // the swap chain. The layer's window shows only while a title runs,
+    // which keeps the display awake.
+    match window_life(message, wparam.0, lparam.0, shows_picture(hwnd.0), true) {
+        WindowLife::EndTitle if ON_WINDOW_LOST.get().is_some() => {
+            lose_window("the window was closed");
+            return LRESULT(0);
+        }
+        WindowLife::EndTitle | WindowLife::Pass => {}
+        WindowLife::Swallow => return LRESULT(0),
+        WindowLife::Destroyed => {
+            window_destroyed(hwnd.0);
+            if message == WM_DESTROY {
+                // SAFETY: ends this window thread's message loop (`pump`).
+                unsafe { PostQuitMessage(0) };
+            }
+        }
+    }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
@@ -16300,5 +16462,117 @@ mod borderless_tests {
             let after = GetThreadDpiAwarenessContext();
             assert_ne!(AreDpiAwarenessContextsEqual(before, after), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod window_life_tests {
+    use super::{
+        SC_SCREENSAVE, WindowLife, forget_shown, mark_lost, present_gate, present_lost_window, window_life,
+    };
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SC_CLOSE, SC_KEYMENU, SC_MONITORPOWER, WM_CLOSE, WM_DESTROY, WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND,
+    };
+
+    /// `DXGI_STATUS_OCCLUDED`: a minimized or covered window, not a failure.
+    const OCCLUDED: i32 = 0x087A_0001;
+    /// `DXGI_ERROR_INVALID_CALL`.
+    const INVALID_CALL: i32 = 0x887A_0001_u32 as i32;
+
+    #[test]
+    fn a_close_ends_the_title() {
+        assert_eq!(window_life(WM_CLOSE, 0, 0, true, true), WindowLife::EndTitle);
+        assert_eq!(window_life(WM_CLOSE, 0, 0, false, false), WindowLife::EndTitle);
+        assert_eq!(window_life(WM_SYSCOMMAND, SC_CLOSE as usize, 0, true, false), WindowLife::EndTitle);
+        // The low four bits of the command are the system's own.
+        assert_eq!(window_life(WM_SYSCOMMAND, SC_CLOSE as usize | 0x2, 0, true, true), WindowLife::EndTitle);
+    }
+
+    #[test]
+    fn screen_saver_and_monitor_off_are_refused_only_while_awake() {
+        assert_eq!(window_life(WM_SYSCOMMAND, SC_SCREENSAVE as usize, 0, true, true), WindowLife::Swallow);
+        assert_eq!(window_life(WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2, true, true), WindowLife::Swallow);
+        assert_eq!(window_life(WM_SYSCOMMAND, SC_MONITORPOWER as usize, 1, true, true), WindowLife::Swallow);
+        // The monitor coming back on is never refused.
+        assert_eq!(window_life(WM_SYSCOMMAND, SC_MONITORPOWER as usize, -1, true, true), WindowLife::Pass);
+        assert_eq!(window_life(WM_SYSCOMMAND, SC_SCREENSAVE as usize, 0, true, false), WindowLife::Pass);
+        assert_eq!(window_life(WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2, true, false), WindowLife::Pass);
+    }
+
+    #[test]
+    fn destroying_only_the_shown_window_loses_it() {
+        assert_eq!(window_life(WM_DESTROY, 0, 0, true, true), WindowLife::Destroyed);
+        assert_eq!(window_life(WM_NCDESTROY, 0, 0, true, false), WindowLife::Destroyed);
+        // A title's other windows (a splash, a helper) come and go freely.
+        assert_eq!(window_life(WM_DESTROY, 0, 0, false, true), WindowLife::Pass);
+        assert_eq!(window_life(WM_NCDESTROY, 0, 0, false, true), WindowLife::Pass);
+    }
+
+    #[test]
+    fn other_messages_pass() {
+        assert_eq!(window_life(WM_SIZE, 0, 0, true, true), WindowLife::Pass);
+        assert_eq!(window_life(WM_SYSCOMMAND, SC_KEYMENU as usize, 0, true, true), WindowLife::Pass);
+    }
+
+    #[test]
+    fn only_the_shown_window_is_forgotten() {
+        let shown = AtomicUsize::new(0x1234);
+        assert!(!forget_shown(&shown, 0x9999));
+        assert_eq!(shown.load(Ordering::Relaxed), 0x1234);
+        assert!(!forget_shown(&shown, 0));
+        assert!(forget_shown(&shown, 0x1234));
+        assert_eq!(shown.load(Ordering::Relaxed), 0);
+        // A second WM_NCDESTROY after WM_DESTROY: already forgotten.
+        assert!(!forget_shown(&shown, 0x1234));
+    }
+
+    #[test]
+    fn a_window_is_lost_once() {
+        let lost = AtomicBool::new(false);
+        assert!(mark_lost(&lost));
+        assert!(!mark_lost(&lost));
+        assert!(lost.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_live_window_is_presented_to() {
+        let lost = AtomicBool::new(false);
+        let stops = Cell::new(0);
+        assert!(present_gate(&lost, true, || stops.set(stops.get() + 1)));
+        assert_eq!(stops.get(), 0);
+        assert!(!lost.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_dead_handle_skips_the_present_and_stops_once() {
+        let lost = AtomicBool::new(false);
+        let stops = Cell::new(0);
+        assert!(!present_gate(&lost, false, || stops.set(stops.get() + 1)));
+        assert_eq!(stops.get(), 1);
+        assert!(lost.load(Ordering::Relaxed));
+        // Every later frame: skipped, and the runtime is not told again.
+        assert!(!present_gate(&lost, false, || stops.set(stops.get() + 1)));
+        assert!(!present_gate(&lost, true, || stops.set(stops.get() + 1)));
+        assert_eq!(stops.get(), 1);
+    }
+
+    #[test]
+    fn a_lost_window_skips_the_present_without_stopping_again() {
+        let lost = AtomicBool::new(true);
+        let stops = Cell::new(0);
+        assert!(!present_gate(&lost, true, || stops.set(stops.get() + 1)));
+        assert_eq!(stops.get(), 0);
+    }
+
+    #[test]
+    fn occluded_is_not_a_lost_window() {
+        assert!(!present_lost_window(OCCLUDED, false));
+        assert!(!present_lost_window(OCCLUDED, true));
+        assert!(!present_lost_window(0, false));
+        // A failure is the window's end only if the window is gone.
+        assert!(!present_lost_window(INVALID_CALL, true));
+        assert!(present_lost_window(INVALID_CALL, false));
     }
 }

@@ -13,6 +13,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, EXECUTION_STATE,
+    SetThreadExecutionState,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
@@ -168,11 +172,23 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
-        return 0;
+    // A user close (close button, Alt+F4, window or taskbar menu, or a
+    // WM_CLOSE sent to it) ends the title; a console title never sees one.
+    // The screen saver and the monitor going off are refused while the
+    // display is kept awake. The window the picture is shown in being
+    // destroyed (by the system, or anything else) ends the title too:
+    // nothing is presented to it after.
+    let shown = larp_gpu::shows_picture(hwnd);
+    match larp_gpu::window_life(message, wparam, lparam, shown, AWAKE.held()) {
+        larp_gpu::WindowLife::EndTitle => {
+            end_title("window closed", Box::new(|| {}));
+            return 0;
+        }
+        larp_gpu::WindowLife::Swallow => return 0,
+        larp_gpu::WindowLife::Destroyed => {
+            larp_gpu::window_destroyed(hwnd);
+        }
+        larp_gpu::WindowLife::Pass => {}
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
@@ -241,6 +257,75 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     });
 }
 
+/// Keeps the display on and the system awake while a title runs. A console
+/// never dims its picture while a game plays, but the host's idle timers
+/// only count the keyboard and mouse, so a pad, a cutscene or a long load
+/// let the screen go dark.
+struct Awake {
+    /// `SetThreadExecutionState`, or a stand-in in tests.
+    set: fn(EXECUTION_STATE) -> EXECUTION_STATE,
+    held: AtomicBool,
+}
+
+impl Awake {
+    const fn new(set: fn(EXECUTION_STATE) -> EXECUTION_STATE) -> Self {
+        Self {
+            set,
+            held: AtomicBool::new(false),
+        }
+    }
+
+    fn hold(&self) {
+        if !self.held.swap(true, Ordering::AcqRel) {
+            (self.set)(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        }
+    }
+
+    /// Gives the display and sleep back to the system's own timers; once,
+    /// however often it is called.
+    fn release(&self) {
+        if self.held.swap(false, Ordering::AcqRel) {
+            (self.set)(ES_CONTINUOUS);
+        }
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
+    }
+}
+
+fn execution_state(state: EXECUTION_STATE) -> EXECUTION_STATE {
+    // SAFETY: a plain call; the state is per thread.
+    unsafe { SetThreadExecutionState(state) }
+}
+
+static AWAKE: Awake = Awake::new(execution_state);
+
+/// Keeps the display awake from [`DisplayAwakeGuard::enter`] until it is
+/// dropped or the title ends. The system ties the request to the thread
+/// that makes it, so it is entered on a thread that lives as long as the
+/// title: the one that waits for the title's main thread.
+pub struct DisplayAwakeGuard {
+    awake: &'static Awake,
+}
+
+impl DisplayAwakeGuard {
+    pub fn enter() -> Self {
+        Self::hold(&AWAKE)
+    }
+
+    fn hold(awake: &'static Awake) -> Self {
+        awake.hold();
+        Self { awake }
+    }
+}
+
+impl Drop for DisplayAwakeGuard {
+    fn drop(&mut self) {
+        self.awake.release();
+    }
+}
+
 /// Set in the environment of a relaunched `larp`: an inherited handle
 /// of the process it replaces.
 const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
@@ -297,9 +382,20 @@ pub fn wait_for_previous() {
     }
 }
 
+/// The picture's window is gone (`larp_gpu::on_window_lost`): the title
+/// ends as when its window is closed, rather than presenting to nothing.
+pub(crate) fn window_lost() {
+    end_title("window lost", Box::new(|| {}));
+}
+
 fn end() {
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
+    // The display and sleep back to the system's timers. The request
+    // belongs to the thread that made it (`run`'s), which ending the
+    // process also clears; this one says so in order and stops the window
+    // procedure refusing the screen saver for the last moments.
+    AWAKE.release();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.
@@ -319,5 +415,60 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Awake, DisplayAwakeGuard, EXECUTION_STATE};
+    use std::cell::RefCell;
+    use windows_sys::Win32::System::Power::{
+        ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
+
+    thread_local! {
+        /// The states each test's thread asked for, in order.
+        static ASKED: RefCell<Vec<EXECUTION_STATE>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record(state: EXECUTION_STATE) -> EXECUTION_STATE {
+        ASKED.with(|asked| asked.borrow_mut().push(state));
+        ES_CONTINUOUS
+    }
+
+    fn asked() -> Vec<EXECUTION_STATE> {
+        ASKED.with(|asked| asked.borrow().clone())
+    }
+
+    const AWAKE: EXECUTION_STATE = ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED;
+
+    #[test]
+    fn the_guard_keeps_the_display_awake_until_dropped() {
+        static TEST: Awake = Awake::new(record);
+        let guard = DisplayAwakeGuard::hold(&TEST);
+        assert_eq!(asked(), [AWAKE]);
+        assert!(TEST.held());
+        drop(guard);
+        assert_eq!(asked(), [AWAKE, ES_CONTINUOUS]);
+        assert!(!TEST.held());
+    }
+
+    #[test]
+    fn release_before_the_end_is_not_repeated_by_the_drop() {
+        static TEST: Awake = Awake::new(record);
+        let guard = DisplayAwakeGuard::hold(&TEST);
+        // `end`, before the process ends.
+        TEST.release();
+        TEST.release();
+        drop(guard);
+        assert_eq!(asked(), [AWAKE, ES_CONTINUOUS]);
+    }
+
+    #[test]
+    fn release_without_a_hold_asks_nothing() {
+        static TEST: Awake = Awake::new(record);
+        TEST.release();
+        assert!(asked().is_empty());
+        assert!(!TEST.held());
     }
 }
