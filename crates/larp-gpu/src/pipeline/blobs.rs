@@ -23,9 +23,10 @@
 //!   file under an entry's name is always whole. The locks shared with
 //!   creation are the map of blobs still queued, held for a lookup, an
 //!   insert or a removal and never over a disk call, and the count of
-//!   bytes queued ([`ByteGate`]), which a creating thread waits on, before
-//!   it takes the map, while the queue is full: at most 256 MiB, or an
-//!   eighth of the commit headroom. What the queue holds
+//!   bytes queued ([`ByteGate`]), which a pipeline worker waits on, before
+//!   it takes the map, while the queue is full (at most 256 MiB, or an
+//!   eighth of the commit headroom); a title thread does not wait, and its
+//!   blob is then not kept. What the queue holds
 //!   when the process is killed is lost and compiled again by the next run.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
 //!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
@@ -553,7 +554,8 @@ struct Counts {
     queue: AtomicU64,
     queue_peak: AtomicU64,
     /// The most bytes queued at once ([`QUEUED_BYTES`]); blobs not kept
-    /// for want of room; the creating threads' waits for room.
+    /// for want of room; the workers' waits for room (of a millisecond or
+    /// more).
     queue_bytes_peak: AtomicU64,
     no_room: AtomicU64,
     room_wait: Timed,
@@ -601,8 +603,8 @@ static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned once made; queuing waits
-/// only while the writers' queue is full ([`queue`]), at most
-/// [`ROOM_PATIENCE`].
+/// only on a pipeline worker while the writers' queue is full ([`queue`]),
+/// at most [`ROOM_PATIENCE`], and never on a title thread.
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
@@ -774,10 +776,30 @@ static QUEUED_BYTES: ByteGate = ByteGate::new();
 const QUEUE_CAP: u64 = 256 << 20;
 const QUEUE_FLOOR: u64 = 16 << 20;
 
-/// How long a creating thread waits for room before its blob is not kept
-/// (compiled again by the next run, as a blob the process ends with).
-/// Bounds the wait where a writer has stopped or the disk does not answer.
+/// How long a pipeline worker (`super::make`) waits for room before its
+/// blob is not kept. Bounds the wait where a writer has stopped or the
+/// disk does not answer. A blob not kept is compiled again: by the next
+/// run, and in this one too for a graphics pipeline made only for its
+/// blob and released (`super::make`), at its first draw.
 const ROOM_PATIENCE: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// This thread is a pipeline worker, which waits for room ([`waits_for_room`]).
+    static WAITS_FOR_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Called by each pipeline worker as it starts: its blobs wait up to
+/// [`ROOM_PATIENCE`] for room in the writers' queue. Every other thread
+/// (the title's, making a pipeline a draw waits for) waits for none: with
+/// the queue full, its blob is not kept.
+pub(crate) fn waits_for_room() {
+    WAITS_FOR_ROOM.set(true);
+}
+
+/// How long this thread's blobs wait for room ([`waits_for_room`]).
+fn room_patience() -> Duration {
+    if WAITS_FOR_ROOM.get() { ROOM_PATIENCE } else { Duration::ZERO }
+}
 
 /// What the writers' queue may hold: an eighth of the commit headroom
 /// (`crate::host::available_commit_headroom`), between [`QUEUE_FLOOR`] and
@@ -850,22 +872,30 @@ fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
 /// Hands `blob` to the writer, once the writers' queue has room for it
 /// ([`QUEUED_BYTES`]): waited for here, before [`QUEUED`] is taken, so the
 /// lookups of other creating threads go on meanwhile. A blob that finds no
-/// room within [`ROOM_PATIENCE`] is not kept.
+/// room in this thread's patience ([`room_patience`]: a worker's
+/// [`ROOM_PATIENCE`], none for a title thread) is not kept.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     let len = blob.len() as u64;
     let cap = queue_cap(crate::host::available_commit_headroom());
+    let patience = room_patience();
     let began = Instant::now();
-    if !QUEUED_BYTES.acquire(len, cap, ROOM_PATIENCE) {
+    let room = QUEUED_BYTES.acquire(len, cap, patience);
+    let waited = began.elapsed();
+    if waited >= Duration::from_millis(1) {
+        COUNTS.room_wait.add(waited);
+    }
+    if !room {
         if COUNTS.no_room.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 queued_mb = QUEUED_BYTES.queued() / 1_000_000,
                 cap_mb = cap / 1_000_000,
-                "pipeline blobs: the writers' queue had no room for a blob in 5 s, it is compiled again by the next run"
+                waited_ms = patience.as_millis() as u64,
+                "pipeline blobs: the writers' queue had no room for a blob, it is not kept and is compiled again \
+                 (the first; the counts line has them all)"
             );
         }
         return;
     }
-    COUNTS.room_wait.add(began.elapsed());
     COUNTS.queue_bytes_peak.fetch_max(QUEUED_BYTES.queued(), Relaxed);
     let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
     queued
@@ -1241,6 +1271,24 @@ mod tests {
         assert_eq!(gate.queued(), 500, "a blob refused room is not counted");
         gate.release(500);
         assert!(gate.acquire(1, 100, Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn only_pipeline_workers_wait_for_room() {
+        // A title thread (any thread not marked) never waits.
+        assert_eq!(room_patience(), Duration::ZERO);
+        let gate = ByteGate::new();
+        assert!(gate.acquire(90, 100, room_patience()));
+        let began = Instant::now();
+        assert!(!gate.acquire(20, 100, room_patience()));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        // A pipeline worker does, up to its patience.
+        let worker = std::thread::spawn(|| {
+            waits_for_room();
+            room_patience()
+        });
+        assert_eq!(worker.join().unwrap(), ROOM_PATIENCE);
+        assert_eq!(room_patience(), Duration::ZERO, "marked on the worker's thread only");
     }
 
     #[test]

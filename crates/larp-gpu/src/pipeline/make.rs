@@ -1460,6 +1460,9 @@ fn workers() -> bool {
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(|| {
                     disable_worker_power_throttling();
+                    // Its blobs wait for room in the writers' queue; a
+                    // title thread's do not (`super::blobs::queue`).
+                    super::blobs::waits_for_room();
                     let mut current_bulk = None;
                     sync_worker_priority(bulk_building(), &mut current_bulk);
                     loop {
