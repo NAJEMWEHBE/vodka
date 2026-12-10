@@ -5470,12 +5470,17 @@ impl Module {
             }
         }
         if any_shifted {
-            for inst in &mut self.insts {
-                if let Op::Extract(V::Inst(src), ref mut lane) = inst.op
-                    && (src as usize) < lane_shift.len()
-                    && lane_shift[src as usize] > 0
-                {
-                    *lane -= lane_shift[src as usize];
+            for b in 0..num_blocks {
+                if !reached[b] {
+                    continue;
+                }
+                for &id in &self.blocks[b].body {
+                    if let Op::Extract(V::Inst(src), ref mut lane) = self.insts[id as usize].op
+                        && (src as usize) < lane_shift.len()
+                        && lane_shift[src as usize] > 0
+                    {
+                        *lane -= lane_shift[src as usize];
+                    }
                 }
             }
         }
@@ -12297,6 +12302,42 @@ mod pr3145_tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    #[test]
+    fn narrow_raw_loads_ignores_unreachable_extracts() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let dead = s.m.new_block();
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let undef = s.m.undef(s.t.i32);
+        let off = s.m.i32(0);
+        let mask = s.m.i8(15);
+        let align = s.m.i32(16);
+        let load = s.op(entry, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, off, undef, mask, align]);
+        // Live path reads only lane 2 (min_lane = 2, so narrow_raw_loads shifts addr by +8 and lanes by -2).
+        let live_v2 = s.m.extract(entry, load, 2);
+        let zero = s.m.i32(0);
+        let one = s.m.i8(1);
+        s.op(entry, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, zero, undef, live_v2, undef, undef, undef, one, align]);
+        s.m.terminate(entry, Term::Ret);
+
+        // Unreachable block still holds an Extract of lane 0 on the same load.
+        let _dead_v0 = s.m.extract(dead, load, 0);
+        s.m.terminate(dead, Term::Ret);
+
+        s.m.narrow_raw_loads();
+        // Live extract of lane 2 must be shifted to lane 0 without underflowing the dead lane-0 extract.
+        let live_extract_lane = s.m.blocks[entry]
+            .body
+            .iter()
+            .find_map(|&id| match s.m.insts[id as usize].op {
+                Op::Extract(src, lane) if src == load => Some(lane),
+                _ => None,
+            });
+        assert_eq!(live_extract_lane, Some(0));
     }
 
     #[test]
