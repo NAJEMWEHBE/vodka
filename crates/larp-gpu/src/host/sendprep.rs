@@ -7,6 +7,8 @@
 //! Later preparations must neither change what an earlier preparation
 //! reads nor consume writes produced by an earlier group's flight. Duplicate
 //! title lists use the original batch so they share their detached recording.
+//! Diagnostics builds check the cuts again after each group is sent, against
+//! what it actually wrote (`sent_with_unsent_dependency`, must be zero).
 //!
 //! `LARP_SEND_AS_PREPARED` defaults to live. Set it to `0` or `off` to disable
 //! splitting, or `report` to time proposed cuts in a single submission.
@@ -118,6 +120,7 @@ fn said(counter: &str, what: std::fmt::Arguments) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 fn reason_name(r: usize) -> &'static str {
     match r {
         CUT_TWICE => "a list named twice",
@@ -354,7 +357,12 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
     mode: u8,
+    /// Live: the groups' title-list boundaries and the title lists'
+    /// summaries, for the check after each group is sent (diagnostics
+    /// builds, `check_rest`).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     bounds: Vec<usize>,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     summaries: Vec<Summary>,
     /// Report: where each group's runs end in the one submission.
     run_ends: Vec<usize>,
@@ -515,7 +523,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
     if mode() == OFF {
         return;
     }
-    let super::Sent { queue, fence, back, backs, closed, .. } = sent;
+    let super::Sent { queue, fence, .. } = sent;
     CALL.with(|c| {
         let mut c = c.borrow_mut();
         let Some(call) = c.as_mut() else { return };
@@ -560,32 +568,43 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         }
         call.last_sent = Some((g, *fence));
         call.sends.push(now);
-        let end = call.bounds[g + 1];
-        let rest = &call.summaries[end..];
-        if rest.is_empty() {
-            return;
-        }
-        // Check against this group's actual write ranges, including
-        // the card copies that preparation added.
-        let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
-        let more: Vec<(usize, usize, usize)> = back
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-            .chain(super::closed_in_line(closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
-        if let Some(why) = rest_reason(&p, rest) {
-            add(DEP_UNSENT, 1);
-            said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
-        }
-        add(PLAN_US, now.elapsed().as_micros() as u64);
+        #[cfg(feature = "diagnostics")]
+        check_rest(call, sent, now);
     });
+}
+
+/// Diagnostics builds: the groups still to send, checked against what group
+/// `call.group` (just sent as `sent`) actually writes, including the card
+/// copies preparation added. Only counts and says (`DEP_UNSENT`); the cuts
+/// were checked when planned ([`cut_bounds`]), so release builds skip this
+/// second look at every list left, made under the submission lock.
+#[cfg(feature = "diagnostics")]
+fn check_rest(call: &Call, sent: &super::Sent, now: Instant) {
+    let super::Sent { back, backs, closed, .. } = sent;
+    let g = call.group;
+    let end = call.bounds[g + 1];
+    let rest = &call.summaries[end..];
+    if rest.is_empty() {
+        return;
+    }
+    let mut p = Prefix::default();
+    p.take(&call.summaries[call.bounds[g]..end]);
+    let more: Vec<(usize, usize, usize)> = back
+        .iter()
+        .flat_map(|(s, r)| {
+            let o = std::sync::Arc::as_ptr(s) as usize;
+            r.iter().map(move |&(a, b)| (o, a, b))
+        })
+        .chain(backs.iter().map(|&(a, b)| (0, a, b)))
+        .chain(super::closed_in_line(closed))
+        .collect();
+    super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
+    super::join_copy_ranges(&mut p.by_copy, more);
+    if let Some(why) = rest_reason(&p, rest) {
+        add(DEP_UNSENT, 1);
+        said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
+    }
+    add(PLAN_US, now.elapsed().as_micros() as u64);
 }
 
 /// The interval's line every 5 s; called at each call with the switch on.
@@ -646,7 +665,11 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[CUT_READ_COPY],
         d[MISSED],
         d[ORDER_BAD],
-        d[DEP_UNSENT],
+        if cfg!(feature = "diagnostics") {
+            d[DEP_UNSENT].to_string()
+        } else {
+            "unchecked (diagnostics builds)".to_owned()
+        },
     );
 }
 

@@ -401,11 +401,15 @@ fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    // The waiting queues of a pass, copied with `WAITING`'s lock let go at
+    // once (a pass takes it again); one buffer for every pass.
+    let mut queues: Vec<usize> = Vec::new();
     loop {
         at_value = false;
-        let queues = lock(&WAITING).clone();
+        queues.clear();
+        queues.extend_from_slice(&lock(&WAITING));
         let mut moved = false;
-        for q in queues {
+        for &q in &queues {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).

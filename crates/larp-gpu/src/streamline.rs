@@ -831,49 +831,70 @@ pub(crate) struct Tag<'a> {
 pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
-    let resource = |t: &Tag| {
+    let input = |t: &Tag, kind: u32| {
         // SAFETY: a live texture of ours.
         let desc = unsafe { t.texture.GetDesc() };
-        Resource {
-            base: Base::new(Guid(0x3a9d70cf, 0x2418, 0x4b72, [0x83, 0x91, 0x13, 0xf8, 0x72, 0x1c, 0x72, 0x61]), 1),
-            kind: 0,
-            native: t.texture.as_raw(),
-            memory: std::ptr::null_mut(),
-            view: std::ptr::null_mut(),
-            state: t.state,
-            width: desc.Width as u32,
-            height: desc.Height,
-            native_format: desc.Format.0 as u32,
-            mip_levels: u32::from(desc.MipLevels),
-            array_layers: u32::from(desc.DepthOrArraySize),
-            gpu_virtual_address: 0,
-            flags: desc.Flags.0 as u32,
-            usage: 0,
-            internal_flags: 0,
-            reserved: 0,
-        }
+        (resource_of(t.texture.as_raw(), t.state, &desc), kind, t.extent)
     };
-    let mut resources: Vec<(Resource, u32, Extent)> =
-        vec![(resource(&depth), BUFFER_DEPTH, depth.extent), (resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)];
-    if let Some(h) = &hudless {
-        resources.push((resource(h), BUFFER_HUDLESS, h.extent));
-    }
-    let tags: Vec<ResourceTag> = resources
-        .iter_mut()
-        .map(|(r, kind, extent)| ResourceTag {
-            base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
-            resource: r,
-            kind: *kind,
-            lifecycle: ONLY_VALID_NOW,
-            extent: *extent,
-        })
-        .collect();
+    // On the stack: the tags point into `inputs`, which stays put for the call.
+    let mut inputs = [
+        Some(input(&depth, BUFFER_DEPTH)),
+        Some(input(&vectors, BUFFER_MOTION_VECTORS)),
+        hudless.as_ref().map(|h| input(h, BUFFER_HUDLESS)),
+    ];
+    let (tags, n) = tags_over(&mut inputs);
     let viewport = viewport();
-    // SAFETY: tags of the SDK's layout over resources alive for the call;
-    // an open list of ours.
-    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
+    // SAFETY: the first `n` tags, of the SDK's layout, over resources alive
+    // for the call; an open list of ours.
+    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), n, list.as_raw()) };
     said("slSetTagForFrame", result);
     result == 0
+}
+
+/// One of a frame's inputs as Streamline takes it: the resource, its buffer
+/// type (`BUFFER_*`) and the part of it the frame uses.
+type Tagged = (Resource, u32, Extent);
+
+/// `sl::Resource` of texture `native` (described by `desc`) in legacy state `state`.
+fn resource_of(native: *mut c_void, state: u32, desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> Resource {
+    Resource {
+        base: Base::new(Guid(0x3a9d70cf, 0x2418, 0x4b72, [0x83, 0x91, 0x13, 0xf8, 0x72, 0x1c, 0x72, 0x61]), 1),
+        kind: 0,
+        native,
+        memory: std::ptr::null_mut(),
+        view: std::ptr::null_mut(),
+        state,
+        width: desc.Width as u32,
+        height: desc.Height,
+        native_format: desc.Format.0 as u32,
+        mip_levels: u32::from(desc.MipLevels),
+        array_layers: u32::from(desc.DepthOrArraySize),
+        gpu_virtual_address: 0,
+        flags: desc.Flags.0 as u32,
+        usage: 0,
+        internal_flags: 0,
+        reserved: 0,
+    }
+}
+
+/// The tags over the inputs there are (in their order), with no allocation,
+/// and how many: each points at its resource in `inputs`, which must not
+/// move until the tags are given. The tags after the count point at nothing.
+fn tags_over(inputs: &mut [Option<Tagged>; 3]) -> ([ResourceTag; 3], u32) {
+    let tag = |resource: *mut Resource, kind: u32, extent: Extent| ResourceTag {
+        base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
+        resource,
+        kind,
+        lifecycle: ONLY_VALID_NOW,
+        extent,
+    };
+    let mut tags: [ResourceTag; 3] = std::array::from_fn(|_| tag(std::ptr::null_mut(), 0, Extent::default()));
+    let mut n = 0;
+    for (resource, kind, extent) in inputs.iter_mut().flatten() {
+        tags[n] = tag(resource, *kind, *extent);
+        n += 1;
+    }
+    (tags, n as u32)
 }
 
 /// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
@@ -950,7 +971,32 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{dlss_int8_ini, dlss_int8_modes};
+    use super::{BUFFER_DEPTH, BUFFER_HUDLESS, BUFFER_MOTION_VECTORS, Extent, ONLY_VALID_NOW, dlss_int8_ini, dlss_int8_modes, resource_of, tags_over};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+
+    fn input(kind: u32, width: u32) -> Option<super::Tagged> {
+        let desc = D3D12_RESOURCE_DESC { Width: u64::from(width), Height: 1, ..Default::default() };
+        Some((resource_of(std::ptr::null_mut(), 0, &desc), kind, Extent { top: 0, left: 0, width, height: 1 }))
+    }
+
+    #[test]
+    fn tags_are_built_on_the_stack_over_the_inputs_given() {
+        let mut inputs = [input(BUFFER_DEPTH, 64), input(BUFFER_MOTION_VECTORS, 32), None];
+        let (tags, n) = tags_over(&mut inputs);
+        assert_eq!(n, 2, "depth and motion vectors, no HUD-less picture");
+        for (i, tag) in tags.iter().take(n as usize).enumerate() {
+            let (resource, kind, extent) = inputs[i].as_mut().unwrap();
+            assert_eq!(tag.resource, std::ptr::from_mut(resource), "tag {i} points at its own input");
+            assert_eq!(tag.kind, *kind);
+            assert_eq!(tag.extent.width, extent.width);
+            assert_eq!(tag.lifecycle, ONLY_VALID_NOW);
+        }
+
+        let mut inputs = [input(BUFFER_DEPTH, 64), input(BUFFER_MOTION_VECTORS, 32), input(BUFFER_HUDLESS, 128)];
+        let (tags, n) = tags_over(&mut inputs);
+        assert_eq!(n, 3, "with the HUD-less picture");
+        assert_eq!(tags.map(|t| t.kind), [BUFFER_DEPTH, BUFFER_MOTION_VECTORS, BUFFER_HUDLESS]);
+    }
 
     #[test]
     fn dlss_int8_accepts_modes_and_aliases_case_insensitively() {

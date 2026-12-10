@@ -188,9 +188,10 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
         .map(|most| most_now(generator, most))
 }
 
-/// The most frames DLSS generates to one of the title's as Streamline last
-/// said with its frame generation on (0: not said yet). [`prepare`] asks
-/// before the swap chain is made, when Streamline may not know.
+/// The most frames DLSS generates to one of the title's, the most Streamline
+/// has said with its frame generation on (0: not said yet; never lowered,
+/// [`update_dlss_most`]). [`prepare`] asks before the swap chain is made,
+/// when Streamline may not know.
 static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
 
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
@@ -1477,6 +1478,87 @@ static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// DLSS-G's state is asked (`slDLSSGGetState`) once in this many presents
+/// with it on, and at once when it was just switched on.
+const SL_POLL_EVERY: u32 = 30;
+/// As Darner does: on, asked for 2 or more, yet showing one frame a present
+/// for SL_STUCK_AFTER presents in a row, DLSS-G is switched off (on again
+/// at the next frame), at most SL_STUCK_TRIES times until it shows more.
+const SL_STUCK_AFTER: u32 = 90;
+const SL_STUCK_TRIES: u32 = 3;
+/// Frames of the title in a row DLSS-G was off for (a map, a menu, a
+/// loading screen) after which the stuck handler's tries start over.
+const SL_CLEAN_OFF: u32 = 30;
+
+/// Presents with DLSS-G on since its state was last asked; whether the
+/// next ask only sets a baseline (DLSS-G was off since the last: what it
+/// counted covers presents it did not generate to).
+static SL_SINCE_POLL: AtomicU32 = AtomicU32::new(0);
+static SL_POLL_FRESH: AtomicBool = AtomicBool::new(true);
+/// The stuck handler: presents in a row showing one frame each, and its
+/// switches off since DLSS-G last showed more.
+static SL_STUCK: AtomicU32 = AtomicU32::new(0);
+static SL_TRIES: AtomicU32 = AtomicU32::new(0);
+/// Frames of the title in a row DLSS-G was off for.
+static SL_OFF_FRAMES: AtomicU32 = AtomicU32::new(0);
+
+/// The most DLSS generates to a frame, `current` as known and `reported`
+/// as Streamline says now: never lowered. It is the card's and driver's,
+/// and a report made while DLSS-G is off or just back on (from a map or a
+/// menu) may say 1, which would hold every later frame to 2x.
+fn update_dlss_most(current: u32, reported: u32) -> u32 {
+    current.max(reported)
+}
+
+/// Whether to ask DLSS-G's state at this present: `since_poll` presents
+/// with it on since the last ask, `transitioned` if it was just switched on.
+fn should_poll_dlssg_state(since_poll: u32, transitioned: bool) -> bool {
+    transitioned || since_poll >= SL_POLL_EVERY
+}
+
+/// Frames shown beyond the title's own: `presented` over the `presents`
+/// since the last ask.
+fn shown_beyond(presented: u32, presents: u32) -> u32 {
+    presented.saturating_sub(presents)
+}
+
+/// The stuck handler at an ask: `presented` frames shown over `presents`
+/// presents, with `stuck` and `tries` as they stand. Their new values, and
+/// whether to switch DLSS-G off (on again at the next frame).
+fn stuck_step(stuck: u32, tries: u32, presented: u32, presents: u32) -> (u32, u32, bool) {
+    if presented > presents {
+        return (0, 0, false);
+    }
+    if tries >= SL_STUCK_TRIES {
+        return (stuck, tries, false);
+    }
+    match stuck.saturating_add(presents) {
+        s if s >= SL_STUCK_AFTER => (0, tries + 1, true),
+        s => (s, tries, false),
+    }
+}
+
+/// Whether a frame given to DLSS-G is a reset (no history for it to use):
+/// the first after it was off (`was_off`), or the title's own reset.
+fn resume_requires_reset(was_off: bool, view_reset: bool) -> bool {
+    was_off || view_reset
+}
+
+/// Whether DLSS-G back on after `off_frames` frames off is a clean resume
+/// (a map or menu closed), which starts the stuck handler's tries over; the
+/// handler's own switch off (no frame off) is not.
+fn clean_resume(off_frames: u32) -> bool {
+    off_frames >= SL_CLEAN_OFF
+}
+
+/// DLSS-G's history and the stuck handler start over.
+fn sl_start_over() {
+    SL_POLL_FRESH.store(true, Relaxed);
+    SL_STUCK.store(0, Relaxed);
+    SL_TRIES.store(0, Relaxed);
+    SL_OFF_FRAMES.store(0, Relaxed);
+}
+
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
     crate::streamline::dlssg(false, 1);
@@ -1488,6 +1570,7 @@ fn streamline_off() {
     }
     forget_inputs();
     *held(&SL_EARLIER) = None;
+    sl_start_over();
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
 
@@ -1549,6 +1632,7 @@ fn streamline_frame(
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
+        SL_POLL_FRESH.store(true, Relaxed);
         tracing::info!(
             generated_each = count,
             "DLSS frame generation: on, {count} generated to each frame of the title ({}x); Streamline presents \
@@ -1571,6 +1655,8 @@ fn streamline_frame(
         counter.fetch_add(1, Relaxed);
         *earlier = None;
         crate::streamline::dlssg(false, count);
+        SL_OFF_FRAMES.fetch_add(1, Relaxed);
+        SL_POLL_FRESH.store(true, Relaxed);
         false
     };
     if plain {
@@ -1589,7 +1675,9 @@ fn streamline_frame(
         }
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    let reset = inputs.reset || earlier.is_none();
+    // Every way DLSS-G goes off clears `earlier`, so the first frame back
+    // on is a reset.
+    let reset = resume_requires_reset(earlier.is_none(), inputs.reset);
     let before = earlier.unwrap_or(view);
     let [right, up, forward, position] = view.axes();
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
@@ -1619,13 +1707,17 @@ fn streamline_frame(
     constants.motion_vectors_3d = 0;
     constants.reset = u8::from(reset);
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
-    if !crate::streamline::set_constants(frame, &constants) {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
-    }
     if side.is_none() {
         *side = Presenting::new(host, swap_chain, (window, format));
     }
     let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()]) };
+    // On before this frame's constants and tags (a map or menu closed, the
+    // stuck handler's retry): they are then taken by DLSS-G on, not
+    // weighed while it is still off. Given only where it changes.
+    crate::streamline::dlssg(true, count);
+    if !crate::streamline::set_constants(frame, &constants) {
+        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
+    }
     // The HUD-less colour, at the back buffer's size: the title's picture
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
@@ -1685,20 +1777,30 @@ fn streamline_frame(
     if !ran || !tagged {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
-    crate::streamline::dlssg(true, count);
     *earlier = Some(view);
+    if clean_resume(SL_OFF_FRAMES.swap(0, Relaxed)) {
+        SL_STUCK.store(0, Relaxed);
+        SL_TRIES.store(0, Relaxed);
+    }
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(count), Relaxed);
-    // How DLSS-G stands (as of the last present), each frame: a change of
-    // status is said at once, the rest every ten seconds or so. As Darner
-    // does: on, asked for 2 or more, yet showing one frame a present for
-    // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
-    // next frame), at most SL_STUCK_TRIES times until it shows more again.
+    // How DLSS-G stands, asked once in SL_POLL_EVERY presents (at once when
+    // it was just switched on, which only sets a baseline): what it showed
+    // over the presents since the last ask, a change of status said at
+    // once, the rest every ten seconds or so; the stuck handler
+    // ([`stuck_step`]) over those presents.
+    let since = SL_SINCE_POLL.load(Relaxed);
+    let fresh = SL_POLL_FRESH.load(Relaxed);
+    if !should_poll_dlssg_state(since, fresh) {
+        // This frame's present counts towards the next ask.
+        SL_SINCE_POLL.store(since + 1, Relaxed);
+        return false;
+    }
+    SL_POLL_FRESH.store(false, Relaxed);
+    SL_SINCE_POLL.store(1, Relaxed);
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
-        // The panel's shown rate (F9) counts the frames Streamline added to the last present.
-        crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
-        // What the menu offers and a count asked for is held to.
-        DLSS_MOST.store(most, Relaxed);
+        // What the menu offers and a count asked for is held to: never lowered.
+        let _ = DLSS_MOST.fetch_update(Relaxed, Relaxed, |known| Some(update_dlss_most(known, most)));
         static STATUS: AtomicU32 = AtomicU32::new(0);
         if STATUS.swap(status, Relaxed) != status {
             tracing::warn!(
@@ -1707,19 +1809,18 @@ fn streamline_frame(
                  2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 GetCurrentBackBufferIndex not called)"
             );
         }
-        static STUCK: AtomicU32 = AtomicU32::new(0);
-        static TRIES: AtomicU32 = AtomicU32::new(0);
-        const SL_STUCK_AFTER: u32 = 90;
-        const SL_STUCK_TRIES: u32 = 3;
-        if presented >= 2 {
-            STUCK.store(0, Relaxed);
-            TRIES.store(0, Relaxed);
-        } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
-            let stuck = STUCK.fetch_add(1, Relaxed) + 1;
-            if stuck >= SL_STUCK_AFTER {
-                STUCK.store(0, Relaxed);
-                let tries = TRIES.fetch_add(1, Relaxed) + 1;
+        if !fresh && since > 0 {
+            // The panel's shown rate (F9) counts the frames Streamline added to the presents since.
+            crate::overlay::perf::presented_more(u64::from(shown_beyond(presented, since)));
+            let (stuck, tries, switch_off) =
+                stuck_step(SL_STUCK.load(Relaxed), SL_TRIES.load(Relaxed), presented, since);
+            SL_STUCK.store(stuck, Relaxed);
+            SL_TRIES.store(tries, Relaxed);
+            if switch_off {
                 crate::streamline::dlssg(false, count);
+                // Back on at the next frame, as a reset, with a fresh baseline.
+                *earlier = None;
+                SL_POLL_FRESH.store(true, Relaxed);
                 tracing::warn!(
                     presents = SL_STUCK_AFTER,
                     tries,
@@ -1735,7 +1836,8 @@ fn streamline_frame(
             *last = Some(Instant::now());
             tracing::info!(
                 status = format_args!("{status:#x}"),
-                presented_each = presented,
+                presented,
+                presents = since,
                 most_generated = most,
                 hudless = hudless.is_some(),
                 "DLSS frame generation: running"
@@ -1753,6 +1855,7 @@ pub(crate) fn before_resize() {
         // on); the next frame with inputs turns it on again.
         crate::streamline::dlssg(false, SL_EACH.load(Relaxed));
         *held(&SL_EARLIER) = None;
+        sl_start_over();
         if let Some(p) = held(&SL_SIDE).as_ref() {
             p.wait();
         }
@@ -1838,7 +1941,73 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
+    use super::{
+        Arc, COPY_SLOTS, CopySlot, SL_CLEAN_OFF, SL_POLL_EVERY, SL_STUCK_AFTER, SL_STUCK_TRIES, clean_resume, copy_slot,
+        resume_requires_reset, should_poll_dlssg_state, shown_beyond, stuck_step, update_dlss_most,
+    };
+
+    #[test]
+    fn a_known_most_is_never_lowered_by_a_later_report() {
+        assert_eq!(update_dlss_most(0, 0), 0, "not said yet");
+        assert_eq!(update_dlss_most(0, 1), 1);
+        assert_eq!(update_dlss_most(0, 3), 3);
+        assert_eq!(update_dlss_most(1, 3), 3, "more is taken");
+        assert_eq!(update_dlss_most(3, 1), 3, "a transient 1 on resume keeps 4x");
+        assert_eq!(update_dlss_most(2, 0), 2);
+        assert_eq!(update_dlss_most(3, 3), 3);
+    }
+
+    #[test]
+    fn dlssg_state_is_asked_at_a_transition_and_then_every_so_many_presents() {
+        assert!(should_poll_dlssg_state(0, true), "asked at once when DLSS-G was just switched on");
+        assert!(!should_poll_dlssg_state(1, false));
+        assert!(!should_poll_dlssg_state(SL_POLL_EVERY - 1, false));
+        assert!(should_poll_dlssg_state(SL_POLL_EVERY, false));
+        // Over a steady run the asks fall from one a present to one in SL_POLL_EVERY.
+        let (mut since, mut asks) = (0, 0);
+        for _ in 0..SL_POLL_EVERY * 10 {
+            if should_poll_dlssg_state(since, false) {
+                asks += 1;
+                since = 0;
+            }
+            since += 1;
+        }
+        assert_eq!(asks, 9, "the first ask comes after SL_POLL_EVERY presents");
+    }
+
+    #[test]
+    fn frames_shown_and_stuck_presents_are_counted_over_the_presents_since_the_last_ask() {
+        // 4x over 30 presents: 120 shown, 90 of them generated.
+        assert_eq!(shown_beyond(120, 30), 90);
+        assert_eq!(shown_beyond(30, 30), 0);
+        assert_eq!(shown_beyond(10, 30), 0);
+        // One shown a present for SL_STUCK_AFTER presents: switched off once.
+        let presents = SL_STUCK_AFTER / 3;
+        let (mut stuck, mut tries) = (0, 0);
+        let mut offs = 0;
+        for _ in 0..3 {
+            let off;
+            (stuck, tries, off) = stuck_step(stuck, tries, presents, presents);
+            offs += u32::from(off);
+        }
+        assert_eq!((offs, tries, stuck), (1, 1, 0));
+        // Generating again: both counts start over.
+        assert_eq!(stuck_step(40, 2, presents * 2, presents), (0, 0, false));
+        // At the cap: never switched off again until it generates.
+        assert_eq!(stuck_step(SL_STUCK_AFTER, SL_STUCK_TRIES, presents, presents), (SL_STUCK_AFTER, SL_STUCK_TRIES, false));
+    }
+
+    #[test]
+    fn a_resume_after_dlssg_was_off_resets_history_and_a_long_off_clears_the_stuck_tries() {
+        assert!(resume_requires_reset(true, false), "the first frame after off has no history");
+        assert!(resume_requires_reset(false, true), "the title's own reset");
+        assert!(!resume_requires_reset(false, false));
+        // A map or menu (off for a while) clears the tries; the stuck
+        // handler's own off-for-one-present does not.
+        assert!(!clean_resume(0));
+        assert!(!clean_resume(SL_CLEAN_OFF - 1));
+        assert!(clean_resume(SL_CLEAN_OFF));
+    }
 
     #[test]
     fn input_copy_pool_uses_only_idle_slots() {

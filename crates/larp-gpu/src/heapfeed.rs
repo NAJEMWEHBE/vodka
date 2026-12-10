@@ -1116,30 +1116,43 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
 /// (`feed_queued`) merged in, in [`SEQ`] order. Returns the generation taken.
 fn take_all(number: u64, feed_queued: &mut Vec<Queued>) -> usize {
     let shards = shards();
-    let mut held: Vec<std::sync::MutexGuard<'static, Shard>> =
-        shards.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner())).collect();
+    // Every shard held at once, locked in their order, on the stack.
+    let mut held: [Option<std::sync::MutexGuard<'static, Shard>>; MAX_SHARDS] =
+        std::array::from_fn(|i| shards.get(i).map(|m| m.lock().unwrap_or_else(|e| e.into_inner())));
     let generation = next_generation();
-    let mut queues = Vec::with_capacity(held.len());
-    for s in held.iter_mut() {
+    let mut queues: [Vec<Queued>; MAX_SHARDS] = std::array::from_fn(|_| Vec::new());
+    for (s, queue) in held.iter_mut().flatten().zip(queues.iter_mut()) {
         let q = std::mem::take(&mut s.queued);
         take_queued_pieces(&q, |x| (x.arena, x.pieces), |arena| s.staging.taken(arena, number));
-        queues.push(q);
+        *queue = q;
     }
     drop(held);
     merge_in_seq(feed_queued, queues, |q| q.seq);
     generation
 }
 
-/// The feed's queue (`into`) with the shards' queues merged in, in [`SEQ`] order.
-fn merge_in_seq<T>(into: &mut Vec<T>, queues: impl IntoIterator<Item = Vec<T>>, seq: impl Fn(&T) -> u64) {
-    let mut any = false;
-    for q in queues {
-        any |= !q.is_empty();
-        into.extend(q);
+/// The feed's queue (`into`) with the shards' queues merged in, in [`SEQ`]
+/// order; true if they had to be sorted. Each queue is in order already (its
+/// copies are numbered under its lock), so one queue with copies is taken as
+/// it is, and queues that do not interleave are only joined.
+fn merge_in_seq<T>(into: &mut Vec<T>, queues: impl IntoIterator<Item = Vec<T>>, seq: impl Fn(&T) -> u64) -> bool {
+    let mut sources = usize::from(!into.is_empty());
+    for mut q in queues {
+        if q.is_empty() {
+            continue;
+        }
+        sources += 1;
+        if into.is_empty() {
+            std::mem::swap(into, &mut q);
+        } else {
+            into.extend(q);
+        }
     }
-    if any {
-        into.sort_unstable_by_key(|x| seq(x));
+    if sources <= 1 || into.is_sorted_by_key(&seq) {
+        return false;
     }
+    into.sort_unstable_by_key(|x| seq(x));
+    true
 }
 
 /// A range queued under a shard's lock whose bytes are copied with the lock released.
@@ -3538,5 +3551,44 @@ mod tests {
         });
         assert_eq!(checked, WRITERS * EACH);
         drop(uploads);
+    }
+
+    #[test]
+    fn merging_one_ordered_queue_skips_the_sort() {
+        let looks = std::cell::Cell::new(0usize);
+        let seq = |x: &u64| {
+            looks.set(looks.get() + 1);
+            *x
+        };
+        // Only a shard queued: its queue is taken as it is.
+        let mut into = Vec::new();
+        assert!(!merge_in_seq(&mut into, [Vec::new(), vec![3u64, 5, 9], Vec::new()], seq));
+        assert_eq!(into, [3, 5, 9]);
+        assert_eq!(looks.get(), 0, "one queue, numbered under its lock, is in order already");
+        // Only the feed queued.
+        let mut into = vec![1u64, 2, 4];
+        assert!(!merge_in_seq(&mut into, [Vec::new(), Vec::new()], seq));
+        assert_eq!(into, [1, 2, 4]);
+        assert_eq!(looks.get(), 0);
+        // Nothing queued.
+        let mut into: Vec<u64> = Vec::new();
+        assert!(!merge_in_seq(&mut into, [Vec::new()], seq));
+        assert!(into.is_empty());
+    }
+
+    #[test]
+    fn merging_queues_sorts_only_where_they_interleave() {
+        // The feed's copies all before the shard's: in order as joined.
+        let mut into = vec![1u64, 2];
+        assert!(!merge_in_seq(&mut into, [vec![3u64, 4]], |x| *x));
+        assert_eq!(into, [1, 2, 3, 4]);
+        // Interleaved across the feed and two shards: sorted.
+        let mut into = vec![2u64, 7];
+        assert!(merge_in_seq(&mut into, [vec![1u64, 5], Vec::new(), vec![3u64, 4, 6]], |x| *x));
+        assert_eq!(into, [1, 2, 3, 4, 5, 6, 7]);
+        // Two shards interleaved, the feed empty.
+        let mut into = Vec::new();
+        assert!(merge_in_seq(&mut into, [vec![1u64, 3], vec![2u64]], |x| *x));
+        assert_eq!(into, [1, 2, 3]);
     }
 }
