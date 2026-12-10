@@ -1600,8 +1600,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+        let found = (color_res.as_ref().map(Interface::as_raw), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
